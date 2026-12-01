@@ -126,6 +126,18 @@ var tags kingbase.Array[string]
 err := db.QueryRowContext(ctx, `SELECT ARRAY['a','b']::text[]`).Scan(&tags)
 ```
 
+A `[]byte` argument is written according to its resolved target: the bytea hex literal
+`\x<hex>` for `bytea` (and the `blob` domain over it) and `0x<hex>` for the variable-length
+MySQL/SQL Server `binary`/`varbinary` types, whose fixed-width forms stay opaque and use the
+binary parameter format. Without a declared target the bytes stay text while they are valid UTF-8
+without a NUL byte or a backslash (a bytea target would read its text input as the escape format)
+and switch to the binary parameter format otherwise, so an arbitrary payload reaches a binary
+column without a cast and without `binary_parameters`. A `[]byte` written to a verified text column
+keeps its raw text spelling; COPY text values always keep the literal spelling.
+
+`sql.ColumnType.Length` reports a character count: a declared length for `varchar`/`char`, and
+`(0,false)` for fixed-width and unbounded types (never the catalog byte width).
+
 A type-changing DDL on a live connection does not refresh that connection's snapshot; open a new
 physical connection when typed access must follow the change.
 

@@ -262,7 +262,7 @@ F-310 requires text/binary equality and explicit errors for uint64 limits, decim
 | nil / nil pointer / invalid sql.Null* | SQL NULL, never dereference or substitute zero |
 | signed/unsigned integers | range check; uint64 above MaxInt64 uses exact decimal encoding and verified target, never int64 cast |
 | bool / sql.NullBool | unwrap validity; qualified bool or explicit verified BIT target; not every NullBool is BIT |
-| bytes | explicit/verified target or server inference; no unconditional bytea OID for raw/blob/varbinary |
+| bytes | a verified bytea target (or its blob domain) takes the bytea hex literal `\x<hex>`, a verified variable-length sys binary/varbinary takes `0x<hex>`, and every other verified target takes the raw text spelling; without a target the bytes stay text while they are valid UTF-8 without a NUL byte or a backslash and use the binary parameter format otherwise; no OID is sent for an unverified name |
 | VarChar* / NChar / DateTime1 | preserve wrapper type until Bind; qualified target resolution |
 | civil/decimal / driver.Valuer | explicit adapters return standard values or internal binder values fully handled before wire; reject unsupported types |
 | Array / CursorString | preserve array shape/NULLs; cursor name does not transfer ownership or imply auto-fetch |
@@ -274,7 +274,7 @@ CheckNamedValue validates/converts, not unconditional acceptance. Preserve wrapp
 
 - DatabaseTypeName is the uppercase actual catalog/backend type without length suffix, not a unified PG alias; preserve exact qualified identity privately. Unknown OID returns empty name.
 - Nullable is (true,true) for known nullable, (false,true) for known nonnullable, (false,false) for unknown. Base-table NOT NULL alone does not prove outer-join/expression nullability; PG RowDescription generally leaves it unknown.
-- Length/precision/scale report ok honestly and define character versus byte units/unbounded values per type/backend. MySQL field byte length is not automatically a character count; integer display width is not precision.
+- Length/precision/scale report ok honestly. Length is a character count: only a character type with a declared length (varchar/char/bpchar from the typmod) reports `(n,true)`, while a fixed-width type reports unknown instead of its catalog byte width and an unbounded type reports unknown. MySQL field byte length is not automatically a character count; integer display width is not precision.
 - ScanType follows §7.1 consistently, independent of caller Scanner. A text-preserving special-value policy must be selected before decoding, not changed only on an exceptional row.
 
 ## 8. Placeholders and Stored Procedures

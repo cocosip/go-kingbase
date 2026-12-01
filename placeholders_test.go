@@ -66,7 +66,7 @@ func TestPlanPlaceholdersTargets(t *testing.T) {
 	if got := plan.targets[1]; got != (targetRef{schema: "pg_catalog", name: pgTypeInt4}) {
 		t.Errorf("target 1 = %v", got)
 	}
-	if got := plan.targets[3]; got != (targetRef{schema: "pg_catalog", name: "bytea"}) {
+	if got := plan.targets[3]; got != (targetRef{schema: "pg_catalog", name: pgTypeBytea}) {
 		t.Errorf("target 3 = %v", got)
 	}
 	if _, ok := plan.targets[2]; ok {

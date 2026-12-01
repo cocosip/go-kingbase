@@ -1,18 +1,22 @@
 package kingbase
 
 import (
+	"bytes"
 	"database/sql/driver"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"strconv"
 	"time"
+	"unicode/utf8"
 )
 
 // encodeParameter encodes one logical argument for a text-format Bind. The
 // target type is inferred by the server because no parameter OIDs are sent;
 // binary parameters and wrapper/default semantics are handled by the binding
-// task.
+// task. A []byte argument is spelled by encodeTextParameter, which knows the
+// target type.
 func encodeParameter(value any) ([]byte, error) {
 	switch typed := value.(type) {
 	case nil:
@@ -42,9 +46,8 @@ func encodeParameter(value any) ([]byte, error) {
 	case DateTime1:
 		return []byte(time.Time(typed).Format("2006-01-02 15:04:05.999999999Z07:00")), nil
 	case []byte:
-		// ponytail: raw bytes go as text; bytea (\x…) and binary formats belong
-		// to the codec task (T-009). Targets that reject the text raise a server
-		// error instead of storing silent corruption.
+		// Raw bytes are the correct text spelling of a text-family target; the
+		// bytea spelling is chosen by encodeTextParameter.
 		return typed, nil
 	case time.Time:
 		// ponytail: always a zone-qualified timestamp; date/time targets are a
@@ -56,12 +59,13 @@ func encodeParameter(value any) ([]byte, error) {
 }
 
 // encodePlanParameters encodes direct-statement parameters. An explicit
-// qualified pg_catalog cast that resolves to one catalog identity may select
-// the verified binary layout; every other parameter keeps text encoding and
-// server inference. No OID is sent or assigned by type name alone.
+// qualified pg_catalog cast that resolves to one catalog identity names the
+// target type; every other parameter keeps text encoding and server inference.
+// The target names the text spelling of a []byte argument and, with binary
+// parameters enabled, may select the verified binary layout. No OID is sent or
+// assigned by type name alone.
 func (c *conn) encodePlanParameters(values []driver.Value, targets map[int]targetRef) ([][]byte, []int16, error) {
-	useBinary := c.cfg != nil && c.cfg.BinaryParameters
-	if useBinary && c.catalog != nil && len(targets) != 0 {
+	if c.catalog != nil && len(targets) != 0 {
 		oids := make([]uint32, len(values))
 		found := false
 		for index, ref := range targets {
@@ -77,8 +81,7 @@ func (c *conn) encodePlanParameters(values []driver.Value, targets map[int]targe
 			return c.encodeParametersWithTypes(values, oids)
 		}
 	}
-	params, err := encodeParameters(values)
-	return params, nil, err
+	return c.encodeParametersWithTypes(values, nil)
 }
 
 // encodeParametersWithTypes encodes a Bind batch for a prepared statement whose
@@ -101,11 +104,12 @@ func (c *conn) encodeParametersWithTypes(values []driver.Value, oids []uint32) (
 				continue
 			}
 		}
-		data, err := encodeParameter(value)
+		data, format, err := c.encodeTextParameter(i, value, oids)
 		if err != nil {
 			return nil, nil, err
 		}
 		params[i] = data
+		formats[i] = format
 	}
 	allText := true
 	for _, format := range formats {
@@ -118,6 +122,77 @@ func (c *conn) encodeParametersWithTypes(values []driver.Value, oids []uint32) (
 		return params, nil, nil
 	}
 	return params, formats, nil
+}
+
+// encodeTextParameter encodes one argument that the verified binary layout did
+// not claim, and reports the parameter format it chose. A []byte argument is
+// spelled by its target (see bytesTextPrefix); without a verified target the
+// text bytes are sent when the text format can carry them and the binary
+// payload otherwise.
+func (c *conn) encodeTextParameter(index int, value driver.Value, oids []uint32) ([]byte, int16, error) {
+	raw, ok := value.([]byte)
+	if !ok {
+		data, err := encodeParameter(value)
+		return data, 0, err
+	}
+	prefix, verified := c.bytesTextPrefix(index, oids)
+	switch {
+	case verified && prefix != "":
+		if len(raw) == 0 {
+			// An empty text value is the empty binary value; a bare prefix
+			// would be a zero-digit hex literal.
+			return raw, 0, nil
+		}
+		return appendHexLiteral(nil, prefix, raw), 0, nil
+	case verified, textSafeBytes(raw):
+		return raw, 0, nil
+	}
+	// The text format cannot carry these bytes (the server parses it as UTF-8
+	// and rejects an embedded NUL), so send the value as the target type's
+	// binary payload: every binary type takes its raw bytes. A fixed-width
+	// numeric target would misread them, but passing such bytes to it is the
+	// caller's error, and the text format could not carry them anyway.
+	return raw, 1, nil
+}
+
+// bytesTextPrefix reports how a verified target parses a []byte argument's text
+// form: the bytea hex prefix for bytea/blob, the sys binary family's 0x prefix
+// for binary/varbinary, and no prefix (the raw text spelling) for every other
+// verified type.
+func (c *conn) bytesTextPrefix(index int, oids []uint32) (prefix string, verified bool) {
+	if index >= len(oids) || oids[index] == 0 {
+		return "", false
+	}
+	schema, name, ok := c.codecName(oids[index])
+	if !ok {
+		return "", false
+	}
+	switch name {
+	case pgTypeBytea:
+		return `\x`, true
+	case sysTypeBinary, sysTypeVarbinary:
+		if schema == schemaSys {
+			return "0x", true
+		}
+	}
+	return "", true
+}
+
+// textSafeBytes reports whether an untargeted []byte can keep the text spelling.
+// The text parameter format carries valid UTF-8 without an embedded NUL, and a
+// backslash is excluded because a bytea target would read its text input as the
+// escape format and silently decode `\\` and `\ooo` sequences.
+func textSafeBytes(raw []byte) bool {
+	return utf8.Valid(raw) && bytes.IndexByte(raw, 0) < 0 && bytes.IndexByte(raw, '\\') < 0
+}
+
+// appendHexLiteral appends the hex text literal <prefix><hex> of the bytes.
+func appendHexLiteral(dst []byte, prefix string, raw []byte) []byte {
+	dst = append(dst, prefix...)
+	start := len(dst)
+	dst = append(dst, make([]byte, hex.EncodedLen(len(raw)))...)
+	hex.Encode(dst[start:], raw)
+	return dst
 }
 
 // binaryParameter encodes one value in its target type's verified binary

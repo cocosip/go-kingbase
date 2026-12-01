@@ -3,15 +3,118 @@
 package live_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/cocosip/go-kingbase"
 )
+
+// TestLiveByteaTextParameter proves a []byte argument reaches every binary
+// column shape without a cast and without binary parameters: text-safe bytes
+// keep the text format, and a NUL or invalid UTF-8 payload switches to the
+// binary parameter format, which each mode's binary type accepts as its raw
+// bytes.
+func TestLiveByteaTextParameter(t *testing.T) {
+	_, conn, meta := liveDB(t)
+	types := []string{"bytea"}
+	switch meta.Mode {
+	case kingbase.ModeOracle:
+		types = append(types, "blob")
+	case kingbase.ModeMySQL:
+		types = append(types, "blob", "varbinary(100)")
+	case kingbase.ModeSQLServer:
+		types = append(types, "varbinary(100)")
+	}
+	large := make([]byte, 1<<20)
+	for i := range large {
+		large[i] = byte(i*31 + 7)
+	}
+	for _, columnType := range types {
+		t.Run(columnType, func(t *testing.T) {
+			liveByteaPayloads(t, conn, columnType, large)
+		})
+	}
+}
+
+// liveByteaPayloads runs the payload matrix against one column type.
+func liveByteaPayloads(t *testing.T, conn *sql.Conn, columnType string, large []byte) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+	table := kingbase.QuoteIdentifier("live_bytea_text_" + strconv.FormatInt(time.Now().UnixNano(), 10))
+	if _, err := conn.ExecContext(ctx, "CREATE TABLE "+table+" (id int primary key, val "+columnType+")"); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cleanupCancel()
+		_, _ = conn.ExecContext(cleanupCtx, "DROP TABLE IF EXISTS "+table)
+	})
+
+	payloads := [][]byte{{}, {0x00}, {0xff, 0xfe}}
+	if !strings.Contains(columnType, "(") {
+		// Only an unbounded type takes the megabyte payload.
+		payloads = append(payloads, large)
+	}
+	for i, payload := range payloads {
+		if _, err := conn.ExecContext(ctx, "INSERT INTO "+table+" (id, val) VALUES ($1, $2)", int64(i), payload); err != nil {
+			t.Fatalf("INSERT payload %d (%d bytes): %v", i, len(payload), err)
+		}
+		var got []byte
+		if err := conn.QueryRowContext(ctx, "SELECT val FROM "+table+" WHERE id = $1", int64(i)).Scan(&got); err != nil {
+			t.Fatalf("SELECT payload %d: %v", i, err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Errorf("payload %d round trip = %s, want %s", i, summarizeBytes(got), summarizeBytes(payload))
+		}
+	}
+
+	// The prepared path resolves the same target from ParameterDescription.
+	prepared, err := conn.PrepareContext(ctx, "INSERT INTO "+table+" (id, val) VALUES ($1, $2)")
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	defer func() { _ = prepared.Close() }()
+	if _, err := prepared.ExecContext(ctx, int64(100), []byte{0x00, 0x7f}); err != nil {
+		t.Fatalf("prepared INSERT: %v", err)
+	}
+	var preparedBlob []byte
+	if err := conn.QueryRowContext(ctx, "SELECT val FROM "+table+" WHERE id = 100").Scan(&preparedBlob); err != nil {
+		t.Fatalf("prepared SELECT: %v", err)
+	}
+	if !bytes.Equal(preparedBlob, []byte{0x00, 0x7f}) {
+		t.Errorf("prepared round trip = %x, want 007f", preparedBlob)
+	}
+
+	// A string argument stays text: the same column keeps the literal bytes.
+	if _, err := conn.ExecContext(ctx, "UPDATE "+table+" SET val = $1 WHERE id = 0", "plain"); err != nil {
+		t.Fatalf("UPDATE string: %v", err)
+	}
+	var text []byte
+	if err := conn.QueryRowContext(ctx, "SELECT val FROM "+table+" WHERE id = 0").Scan(&text); err != nil {
+		t.Fatalf("SELECT string: %v", err)
+	}
+	if string(text) != "plain" {
+		t.Errorf("string parameter stored %q, want plain", text)
+	}
+}
+
+// summarizeBytes keeps a failure message readable for a megabyte payload.
+func summarizeBytes(raw []byte) string {
+	const limit = 32
+	if len(raw) <= limit {
+		return fmt.Sprintf("%x (%d bytes)", raw, len(raw))
+	}
+	return fmt.Sprintf("%x... (%d bytes)", raw[:limit], len(raw))
+}
 
 func TestLiveGeneratedID(t *testing.T) {
 	_, _, meta := liveDB(t)

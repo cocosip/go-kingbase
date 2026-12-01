@@ -196,18 +196,6 @@ func markUncertain(err error) error {
 	return uncertain(err)
 }
 
-func encodeParameters(values []driver.Value) ([][]byte, error) {
-	params := make([][]byte, len(values))
-	for i, value := range values {
-		encoded, err := encodeParameter(value)
-		if err != nil {
-			return nil, err
-		}
-		params[i] = encoded
-	}
-	return params, nil
-}
-
 // beginCommand applies the operation deadline and refuses reuse of a retired
 // connection. A closed connection is a pre-execution failure, so ErrBadConn is
 // safe here for database/sql to retry on another connection.

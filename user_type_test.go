@@ -194,8 +194,8 @@ func TestBuiltinIdentityRequiresQualifiedBaseShape(t *testing.T) {
 			t.Errorf("column %d DatabaseTypeName = %q, want the actual catalog name %q", i, name, want)
 		}
 	}
-	if length, ok := typed.ColumnTypeLength(0); !ok || length != 4 {
-		t.Errorf("builtin int4 length = %d %v, want 4", length, ok)
+	if length, ok := typed.ColumnTypeLength(0); ok {
+		t.Errorf("builtin int4 length = %d, want unknown (bytes are not characters)", length)
 	}
 	if _, ok := typed.ColumnTypeLength(2); ok {
 		t.Error("composite pg_catalog.int4 reports a length")

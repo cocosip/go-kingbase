@@ -1198,8 +1198,8 @@ func TestColumnMetadata(t *testing.T) {
 	if length, ok := lengths.ColumnTypeLength(3); length != 0 || ok {
 		t.Errorf("bytea length = %d, %v, want unknown", length, ok)
 	}
-	if length, ok := lengths.ColumnTypeLength(4); length != 4 || !ok {
-		t.Errorf("int4 length = %d, %v, want 4, true", length, ok)
+	if length, ok := lengths.ColumnTypeLength(4); length != 0 || ok {
+		t.Errorf("int4 length = %d, %v, want unknown (a fixed width is bytes, not characters)", length, ok)
 	}
 	if possible, ok := nullable.ColumnTypeNullable(0); !possible || ok {
 		t.Errorf("nullable = %v, %v, want true,false (unknown)", possible, ok)
@@ -1209,6 +1209,77 @@ func TestColumnMetadata(t *testing.T) {
 	}
 	if scan := result.(driver.RowsColumnTypeScanType).ColumnTypeScanType(0); scan != reflect.TypeOf("") {
 		t.Errorf("ScanType = %v, want string", scan)
+	}
+	if err := result.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	_ = physical.Close()
+}
+
+// TestColumnTypeLengthReportsCharactersOnly pins the sql.ColumnType.Length
+// contract: a character count for a character type with a declared length, and
+// unknown for every fixed-width type whose catalog typlen is a byte size.
+func TestColumnTypeLengthReportsCharactersOnly(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		columns := []wire.ColumnDescription{
+			{Name: "v", TypeOID: 1043, TypeLen: -1, TypeMod: 54, Format: 0},
+			{Name: "c", TypeOID: 1042, TypeLen: -1, TypeMod: 7, Format: 0},
+			{Name: "t", TypeOID: 25, TypeLen: -1, TypeMod: -1, Format: 0},
+			{Name: "i8", TypeOID: 20, TypeLen: 8, TypeMod: -1, Format: 0},
+			{Name: "b", TypeOID: 16, TypeLen: 1, TypeMod: -1, Format: 0},
+			{Name: "ts", TypeOID: 1184, TypeLen: 8, TypeMod: -1, Format: 0},
+			{Name: "bl", TypeOID: 17, TypeLen: -1, TypeMod: -1, Format: 0},
+		}
+		if err := peer.RowDescription(columns); err != nil {
+			peer.Errorf("RowDescription: %v", err)
+			return
+		}
+		if err := peer.DataRow([][]byte{
+			[]byte("x"), []byte("abc"), []byte("t"), []byte("1"),
+			[]byte("t"), []byte("2024-01-02 03:04:05+00"), []byte(`\x01`),
+		}); err != nil {
+			peer.Errorf("DataRow: %v", err)
+			return
+		}
+		_ = peer.CommandComplete("SELECT 1")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	result, err := physical.QueryContext(context.Background(), "SELECT v, c, t, i8, b, ts, bl", nil)
+	if err != nil {
+		t.Fatalf("QueryContext: %v", err)
+	}
+	lengths := result.(driver.RowsColumnTypeLength)
+	cases := []struct {
+		name  string
+		index int
+		want  int64
+		known bool
+	}{
+		{"varchar(50)", 0, 50, true},
+		{"char(3)", 1, 3, true},
+		{"text", 2, 0, false},
+		{"int8", 3, 0, false},
+		{"bool", 4, 0, false},
+		{"timestamptz", 5, 0, false},
+		{pgTypeBytea, 6, 0, false},
+	}
+	for _, testCase := range cases {
+		length, ok := lengths.ColumnTypeLength(testCase.index)
+		if length != testCase.want || ok != testCase.known {
+			t.Errorf("%s length = %d, %v, want %d, %v", testCase.name, length, ok, testCase.want, testCase.known)
+		}
 	}
 	if err := result.Close(); err != nil {
 		t.Fatalf("Close: %v", err)

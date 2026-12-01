@@ -91,9 +91,9 @@ func TestLiveBackendTerminationRecovery(t *testing.T) {
 // buffer sizes survive parameter round trips and a COPY batch that flushes many
 // times.
 func TestLiveLargePayloadRoundTrip(t *testing.T) {
-	// Binary parameters keep a NUL-bearing bytea valid: the text parameter
-	// format rejects a NUL as invalid UTF-8, so the blob goes through the
-	// binary parameter path the DSN opts into.
+	// This probe exercises the binary parameter path the DSN opts into; the
+	// text path is covered by TestLiveByteaTextParameter, which sends the same
+	// NUL-bearing blob without binary parameters.
 	db, err := sql.Open("kingbase", os.Getenv("KINGBASE_TEST_DSN")+" binary_parameters=yes")
 	if err != nil {
 		t.Fatalf("Open: %v", err)

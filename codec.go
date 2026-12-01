@@ -51,9 +51,13 @@ const (
 	pgTypeName        = "name"
 	pgTypeMoney       = "money"
 	pgTypeUUID        = "uuid"
-	pgTypeMacaddr     = "macaddr"
-	pgTypeMacaddr8    = "macaddr8"
-	pgTypeUnknown     = "unknown"
+	// sysTypeBinary and sysTypeVarbinary are the sys-schema binary types whose
+	// text input is a 0x<hex> literal rather than the bytea \x form.
+	sysTypeBinary    = "binary"
+	sysTypeVarbinary = "varbinary"
+	pgTypeMacaddr    = "macaddr"
+	pgTypeMacaddr8   = "macaddr8"
+	pgTypeUnknown    = "unknown"
 
 	// modeTypeDatetime is the mode-specific datetime whose binary payload is a
 	// plain wall-clock stamp.
@@ -114,15 +118,15 @@ var modeTypeSpecs = map[CompatibilityMode]map[string]modeTypeSpec{
 		"uint4":          {4, modeCodecUint4},
 		"uint8":          {8, modeCodecUint8},
 		modeTypeDatetime: {8, modeCodecDatetime},
-		"binary":         {-1, modeCodecBytes},
-		"varbinary":      {-1, modeCodecBytes},
+		sysTypeBinary:    {-1, modeCodecBytes},
+		sysTypeVarbinary: {-1, modeCodecBytes},
 	},
 	ModeSQLServer: {
 		"tinyint":        {1, modeCodecUTinyint},
 		modeTypeDatetime: {8, modeCodecDatetime},
 		"smalldatetime":  {8, modeCodecDatetime},
-		"binary":         {-1, modeCodecBytes},
-		"varbinary":      {-1, modeCodecBytes},
+		sysTypeBinary:    {-1, modeCodecBytes},
+		sysTypeVarbinary: {-1, modeCodecBytes},
 		"nchar":          {-1, modeCodecNString},
 		"nvarchar":       {-1, modeCodecNString},
 		"bit":            {1, modeCodecBoolBit},
@@ -442,6 +446,9 @@ func strictBool(value string) (bool, bool) {
 	}
 }
 
+// decodeBytea decodes a bytea text value. The hex form is \x<hex>; the legacy
+// escape form, which the blob domain over bytea always emits, doubles a literal
+// backslash and writes every other byte as \ooo.
 func decodeBytea(data []byte) []byte {
 	if len(data) >= 2 && data[0] == '\\' && data[1] == 'x' {
 		decoded := make([]byte, hex.DecodedLen(len(data)-2))
@@ -449,9 +456,30 @@ func decodeBytea(data []byte) []byte {
 			return decoded
 		}
 	}
-	// The legacy escape format is returned verbatim rather than mangled.
-	return data
+	// A prefix that is not valid hex is not the hex form; the escape pass below
+	// leaves the backslash in place.
+	out := make([]byte, 0, len(data))
+	for i := 0; i < len(data); i++ {
+		if data[i] != '\\' || i+1 >= len(data) {
+			out = append(out, data[i])
+			continue
+		}
+		if data[i+1] == '\\' {
+			out = append(out, '\\')
+			i++
+			continue
+		}
+		if i+3 < len(data) && isOctalByte(data[i+1]) && isOctalByte(data[i+2]) && isOctalByte(data[i+3]) {
+			out = append(out, (data[i+1]-'0')<<6|(data[i+2]-'0')<<3|(data[i+3]-'0'))
+			i += 3
+			continue
+		}
+		out = append(out, data[i])
+	}
+	return out
 }
+
+func isOctalByte(c byte) bool { return c >= '0' && c <= '7' }
 
 func parseDate(value string) (time.Time, error) {
 	if parsed, err := time.Parse(dateLayouts[0], value); err == nil && validTemporalYear(parsed) {
@@ -746,7 +774,7 @@ var builtinShapes = map[string]struct {
 }{
 	"bool":         {'b', 1},
 	pgTypeTinyint:  {'b', 1},
-	"bytea":        {'b', -1},
+	pgTypeBytea:    {'b', -1},
 	"char":         {'b', 1},
 	pgTypeName:     {'b', 64},
 	"int2":         {'b', 2},

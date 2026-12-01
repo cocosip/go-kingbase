@@ -519,7 +519,7 @@ func TestCopyInBinaryKinds(t *testing.T) {
 		{ModePG, schemaPGCatalog, "bool", 1, copyBool},
 		{ModePG, schemaPGCatalog, pgTypeText, -1, copyText},
 		{ModePG, schemaPGCatalog, "varchar", -1, copyText},
-		{ModePG, schemaPGCatalog, "bytea", -1, copyBytea},
+		{ModePG, schemaPGCatalog, pgTypeBytea, -1, copyBytea},
 		{ModePG, schemaPGCatalog, "date", 4, copyDateDays},
 		{ModePG, schemaPGCatalog, "date", 8, copyDateMicros},
 		{ModePG, schemaPGCatalog, "timestamp", 8, copyTimestamp},

@@ -138,9 +138,9 @@ func (r *rows) ColumnTypeNullable(_ int) (bool, bool) {
 	return true, false
 }
 
-// ColumnTypeLength returns the fixed catalog length or the declared character
-// length from the column typmod. Character types report characters; unbounded
-// and opaque types report unknown.
+// ColumnTypeLength returns the declared character length of a character type.
+// sql.ColumnType.Length is a character count, so a fixed-width type's byte size
+// (int8, bool, timestamptz, ...) and an unbounded type both report unknown.
 func (r *rows) ColumnTypeLength(index int) (int64, bool) {
 	column := r.columns[index]
 	info, known := r.conn.typeMetadata(column.TypeOID)
@@ -152,10 +152,6 @@ func (r *rows) ColumnTypeLength(index int) (int64, bool) {
 		if column.TypeMod >= 4 {
 			return int64(column.TypeMod - 4), true
 		}
-		return 0, false
-	}
-	if info.length > 0 {
-		return int64(info.length), true
 	}
 	return 0, false
 }

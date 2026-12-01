@@ -1,6 +1,7 @@
 package kingbase
 
 import (
+	"bytes"
 	"context"
 	"database/sql/driver"
 	"encoding/binary"
@@ -13,6 +14,73 @@ import (
 	"github.com/cocosip/go-kingbase/internal/testpeer"
 	"github.com/cocosip/go-kingbase/internal/wire"
 )
+
+// TestByteaHexParameterSpelling covers the payloads a raw text parameter cannot
+// carry: empty, NUL, high bytes and a megabyte of binary.
+func TestByteaHexParameterSpelling(t *testing.T) {
+	large := make([]byte, 1<<20)
+	for i := range large {
+		large[i] = byte(i * 7)
+	}
+	for _, payload := range [][]byte{{}, {0x00}, {0xff, 0xfe}, large} {
+		encoded := appendHexLiteral(nil, `\x`, payload)
+		if len(encoded) != 2+2*len(payload) || encoded[0] != '\\' || encoded[1] != 'x' {
+			t.Fatalf("appendHexLiteral(%d bytes) = %q, want a \\x prefix and hex digits", len(payload), encoded)
+		}
+		if got := decodeBytea(encoded); !bytes.Equal(got, payload) {
+			t.Errorf("decodeBytea(appendHexLiteral(%d bytes)) = %d bytes, want the payload", len(payload), len(got))
+		}
+	}
+}
+
+// TestDecodeByteaEscapeFormat covers the escape text a blob domain over bytea
+// always emits: a doubled backslash and \ooo for every other byte.
+func TestDecodeByteaEscapeFormat(t *testing.T) {
+	cases := []struct {
+		text string
+		want []byte
+	}{
+		{"plain", []byte("plain")},
+		{"A\\000", []byte{'A', 0x00}},
+		{"\\\\", []byte{'\\'}},
+		{"\\377\\376", []byte{0xff, 0xfe}},
+		{`\x4100`, []byte{0x41, 0x00}},
+	}
+	for _, testCase := range cases {
+		if got := decodeBytea([]byte(testCase.text)); !bytes.Equal(got, testCase.want) {
+			t.Errorf("decodeBytea(%q) = %x, want %x", testCase.text, got, testCase.want)
+		}
+	}
+}
+
+// TestTextSafeBytes pins the text/binary boundary: the text parameter format
+// carries valid UTF-8 without an embedded NUL and nothing else.
+func TestTextSafeBytes(t *testing.T) {
+	large := make([]byte, 1<<20)
+	for i := range large {
+		large[i] = byte('a' + i%26)
+	}
+	cases := []struct {
+		name string
+		raw  []byte
+		want bool
+	}{
+		{"empty", []byte{}, true},
+		{"ascii", []byte("plain"), true},
+		{"utf8 multibyte", []byte("héllo"), true},
+		{"large ascii", large, true},
+		{"NUL", []byte{0x00}, false},
+		{"high bytes", []byte{0xff, 0xfe}, false},
+		{"NUL after text", []byte("a\x00b"), false},
+		{"backslash", []byte("a\\000b"), false},
+		{"path with backslash", []byte(`C:\data`), false},
+	}
+	for _, testCase := range cases {
+		if got := textSafeBytes(testCase.raw); got != testCase.want {
+			t.Errorf("%s: textSafeBytes = %v, want %v", testCase.name, got, testCase.want)
+		}
+	}
+}
 
 // binarySelectColumns is the binary form of selectColumns.
 func binarySelectColumns() []wire.ColumnDescription {
@@ -49,7 +117,7 @@ func TestBinaryValueCodecs(t *testing.T) {
 		{typ: "float4", data: encodeInt4(int32(math.Float32bits(1.5))), want: 1.5, exists: true},
 		{typ: "float8", data: encodeInt8(int64(math.Float64bits(2.5))), want: 2.5, exists: true},
 		{typ: "text", data: []byte(testHello), want: testHello, exists: true},
-		{typ: "bytea", data: []byte{1, 2}, want: []byte{1, 2}, exists: true},
+		{typ: pgTypeBytea, data: []byte{1, 2}, want: []byte{1, 2}, exists: true},
 		{typ: "jsonb", data: append([]byte{1}, []byte(testJSONBody)...), want: testJSONBody, exists: true},
 		{typ: "date", data: encodeInt4(0), want: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC), exists: true},
 		{

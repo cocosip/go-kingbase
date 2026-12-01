@@ -116,11 +116,14 @@ func TestExplicitByteaTargetSelectsBinaryParameter(t *testing.T) {
 	}
 }
 
-func TestRawBytesDoNotSelectByteaTarget(t *testing.T) {
+// TestUnverifiedNonTextBytesUseBinaryFormat proves the no-cast path for bytes
+// the text format cannot carry: the parameter goes out in the binary format, so
+// the target type's own binary input decides the value.
+func TestUnverifiedNonTextBytesUseBinaryFormat(t *testing.T) {
 	const query = "SELECT $1"
-	raw := []byte{0xde, 0xad}
-	srv := targetQueryServer(t, query, nil, [][]byte{raw}, 17, 1, raw)
-	db := sql.OpenDB(newConnector(peerConfig(t, srv, "binary_parameters=yes")))
+	raw := []byte{0xff, 0xfe}
+	srv := targetQueryServer(t, query, []int16{1}, [][]byte{raw}, 17, 1, raw)
+	db := sql.OpenDB(newConnector(peerConfig(t, srv, "")))
 	defer func() { _ = db.Close() }()
 	var got []byte
 	if err := db.QueryRow(query, raw).Scan(&got); err != nil {
@@ -128,5 +131,56 @@ func TestRawBytesDoNotSelectByteaTarget(t *testing.T) {
 	}
 	if !slices.Equal(got, raw) {
 		t.Errorf("value = %q, want %q", got, raw)
+	}
+}
+
+// TestUnverifiedTextSafeBytesStayText proves a text-safe []byte keeps the raw
+// text spelling, so writing bytes to a text column still stores that text.
+func TestUnverifiedTextSafeBytesStayText(t *testing.T) {
+	const query = "SELECT $1"
+	raw := []byte("hello")
+	srv := targetQueryServer(t, query, nil, [][]byte{raw}, 25, 0, raw)
+	db := sql.OpenDB(newConnector(peerConfig(t, srv, "")))
+	defer func() { _ = db.Close() }()
+	var got string
+	if err := db.QueryRow(query, raw).Scan(&got); err != nil {
+		t.Fatalf("QueryRow: %v", err)
+	}
+	if got != "hello" {
+		t.Errorf("value = %q, want hello", got)
+	}
+}
+
+// TestByteaCastTargetUsesHexText proves a verified bytea target selects the hex
+// text spelling even when binary parameters are off.
+func TestByteaCastTargetUsesHexText(t *testing.T) {
+	const query = "SELECT $1::pg_catalog.bytea"
+	raw := []byte{0x00, 0xff}
+	srv := targetQueryServer(t, query, nil, [][]byte{[]byte(`\x00ff`)}, 17, 0, []byte(`\x00ff`))
+	db := sql.OpenDB(newConnector(peerConfig(t, srv, "")))
+	defer func() { _ = db.Close() }()
+	var got []byte
+	if err := db.QueryRow(query, raw).Scan(&got); err != nil {
+		t.Fatalf("QueryRow: %v", err)
+	}
+	if !slices.Equal(got, raw) {
+		t.Errorf("value = %q, want %q", got, raw)
+	}
+}
+
+// TestTextCastTargetKeepsRawBytes proves a verified text target keeps the raw
+// text spelling, so []byte written to a text column stays that text.
+func TestTextCastTargetKeepsRawBytes(t *testing.T) {
+	const query = "SELECT $1::pg_catalog.text"
+	raw := []byte("hello")
+	srv := targetQueryServer(t, query, nil, [][]byte{raw}, 25, 0, raw)
+	db := sql.OpenDB(newConnector(peerConfig(t, srv, "")))
+	defer func() { _ = db.Close() }()
+	var got string
+	if err := db.QueryRow(query, raw).Scan(&got); err != nil {
+		t.Fatalf("QueryRow: %v", err)
+	}
+	if got != "hello" {
+		t.Errorf("value = %q, want hello", got)
 	}
 }
