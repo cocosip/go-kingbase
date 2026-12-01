@@ -51,7 +51,7 @@ Key conclusion: **the behaviour code of the four snapshots is almost identical; 
 | Statement | `NumInput` | count | count | count | `-1` |
 | Placeholders | accepted styles | `$n`/`?`/`@name`/`:name` | same | same | same |
 | Stored procedure | fixed return value | none | none | none | yes (`NumInput=-1`, decided by mode) |
-| Stored procedure | procedure-name rewriting | none | none | none | yes (call sites check `databaseMode`, see §8) |
+| Stored procedure | procedure-name rewriting | none | none | none | yes (call sites check `database_mode`, see §8) |
 | Stored procedure | OUT parameter decoding | per server | per server | per server | special `tinyint`/`bit` branches |
 | Auto-increment | `LastInsertId` | opt-in: append `RETURNING *` | same | same | same |
 | Auto-increment | `tinyint` last-ID conversion | `int8` | `int8` | `int8` | `uint8` |
@@ -113,7 +113,7 @@ flowchart TD
 | Decision | Contract |
 |---|---|
 | Pooling | database/sql owns pooling; provide reset, validation and safe retirement hooks, not a second pool |
-| Protocol | wireProtocol=pg by default; mysql is explicit and conditional on M5; mode never selects a handshake |
+| Protocol | wire_protocol=pg by default; mysql is explicit and conditional on M5; mode never selects a handshake |
 | Behaviour | share mode profiles; add release/capability rules only when server evidence requires them |
 | Types | per-connection qualified catalog for PG; negotiated field codes for MySQL; no product OID constants |
 | State | immutable profile/catalog per connection; no mutable process-global mode, OID or version selection |
@@ -124,7 +124,7 @@ flowchart TD
 - Inspected SDKs use PG-v3 messages. Sample PG-style kernel values do not prove that every V8/V9 release has identical kernel, protocol extensions or authentication.
 - Record raw server_version/server_version_num when supplied and raw product release from a bounded verified version query. SELECT version() is a candidate for V16; do not invent a product function. Preserve unparsed strings and report unknown fields. A required but unestablished identity prevents acceptance of that profile.
 - Sampled official mode documentation describes instance-initialization selection. Do not assert CREATE DATABASE ... DBCOMPATIBILITY support or mutable per-database modes without release-specific evidence. Read through the intended target connection without inferring where the mode is stored. V14 checks scope without requiring unsupported DDL.
-- compatibilityMode declares client semantics; it never changes the server mode. Startup/verified-query evidence is authoritative; a conflicting explicit declaration fails. If discovery is unavailable, an explicit declaration is allowed only as labelled unverified fallback, subject to identity/catalog requirements (§9).
+- compatibility_mode declares client semantics; it never changes the server mode. Startup/verified-query evidence is authoritative; a conflicting explicit declaration fails. If discovery is unavailable, an explicit declaration is allowed only as labelled unverified fallback, subject to identity/catalog requirements (§9).
 - V8R3 compatible_level is historical evidence, not an established V9 synonym. V8 is later work; V11/V13 gate future claims.
 - PG and sys catalog names are candidates verified per profile. Generated SDK lists do not establish live namespace, shape or access permissions.
 
@@ -137,15 +137,15 @@ The native MySQL extension is a candidate second backend (Appendix C). Actual li
 ## 4. Connection String
 
 ```text
-kingbase://user:pass@host:54321/db?compatibilityMode=mysql&wireProtocol=pg&sslmode=require
+kingbase://user:pass@host:54321/db?compatibility_mode=mysql&wire_protocol=pg&sslmode=require
 ```
 
-compatibilityMode selects semantics; wireProtocol selects transport. There is no user-selected product-version/catalog table. Required identity and metadata come from physical initialization.
+compatibility_mode selects semantics; wire_protocol selects transport. There is no user-selected product-version/catalog table. Required identity and metadata come from physical initialization.
 
 | Parameter | Values | Default | Contract |
 |---|---|---|---|
-| compatibilityMode | auto / pg / oracle / mysql / sqlserver | auto | aliases compatibleMode, compatible_mode, mode, databaseMode; never changes server mode |
-| wireProtocol | pg / mysql | pg | no auto value; mysql fails clearly until M5 ships |
+| compatibility_mode | auto / pg / oracle / mysql / sqlserver | auto | aliases compatible_mode, compatiblemode, mode, database_mode; names fold case and underscores; never changes server mode |
+| wire_protocol | pg / mysql | pg | no auto value; mysql fails clearly until M5 ships |
 | binary_parameters | yes / no | no | binary bytes require verified target type/format; no unconditional bytea assignment |
 | disable_prepared_binary_result | yes / no | no | compatibility option; text/binary must preserve values/metadata |
 | get_last_insert_id | yes / no | no | alias get_auto_increment_id; restricted contract in §8.3 |
@@ -174,7 +174,7 @@ Normalize driver keys by ASCII lowercase and underscore removal; aliases are exp
 The following are equivalent including TLS policy:
 
 ```text
-kingbase://u:p@h:54321/db?compatibilityMode=MYSQL&SSLMode=VERIFY-FULL
+kingbase://u:p@h:54321/db?compatibility_mode=MYSQL&SSLMode=VERIFY-FULL
 kingbase://u:p@h:54321/db?COMPATIBILITYMODE=mysql&sslmode=verify-full
 kingbase://u:p@h:54321/db?compatibleMode=MySql&sslmode=verify-full
 kingbase://u:p@h:54321/db?mode=mysql&sslmode=verify-full
@@ -269,6 +269,8 @@ F-310 requires text/binary equality and explicit errors for uint64 limits, decim
 | sql.Out / ReturnStatus | operation metadata; assign only under verified routine form (§8.2) |
 
 CheckNamedValue validates/converts, not unconditional acceptance. Preserve wrappers until OID selection; check exact ranges/nil/error behaviour. Evaluate a Valuer once per logical argument before duplicate-bind expansion. NumInput follows §8.1.
+
+The binary parameter format is the target type's own receive payload, so a target without a binary receive function (a user-defined base type) fails with an explicit server error instead of storing a mangled text value.
 
 ### 7.4 Metadata
 
@@ -557,7 +559,7 @@ No third-party report establishes accepted server support here. The primary-sour
 
 ### C.1 Scope and selection
 
-This candidate backend is M5, selected only by wireProtocol=mysql. V12 establishes which editions/deployments actually expose it; V15 independently accepts the standalone packaging and all-mode extension where they exist. The SQL compatibility name or SDK packaging cannot prove listener availability. Until M5 passes, selecting mysql fails clearly; no automatic substitution of another driver.
+This candidate backend is M5, selected only by wire_protocol=mysql. V12 establishes which editions/deployments actually expose it; V15 independently accepts the standalone packaging and all-mode extension where they exist. The SQL compatibility name or SDK packaging cannot prove listener availability. Until M5 passes, selecting mysql fails clearly; no automatic substitution of another driver.
 
 Shared database/sql, error and operation-lifetime contracts still apply. PG catalog SQL, CancelRequest, ReadyForQuery, COPY and LISTEN are not sent on this path. Native bootstrap for product identity, mode, encoding and reset must be verified separately. Do not run SHOW database_mode or SELECT pg_type merely because it works over PG. Auto mode fails if native discovery cannot establish it; an explicit declaration remains labelled unverified and cannot override a conflicting server report.
 

@@ -245,3 +245,49 @@ func TestBuiltinShapeMismatchDisablesCodec(t *testing.T) {
 		})
 	}
 }
+
+// TestBytesTextPrefixPinsVerifiedTargetSpelling pins the text spelling of a
+// []byte argument per verified target: the bytea hex literal for bytea and for
+// the blob domain over it, the sys 0x literal for binary/varbinary, and the raw
+// text spelling for every other verified type. No verified target selects none.
+func TestBytesTextPrefixPinsVerifiedTargetSpelling(t *testing.T) {
+	const (
+		oidText   = 25
+		oidBytea  = 17
+		oidBlob   = 8013
+		oidBinary = 75016
+		oidVarBin = 75015
+		oidOpaque = 99999
+	)
+	catalog := &typeCatalog{byOID: map[uint32]typeInfo{
+		oidText:   {schema: schemaPGCatalog, name: pgTypeText, kind: 'b', length: -1},
+		oidBytea:  {schema: schemaPGCatalog, name: pgTypeBytea, kind: 'b', length: -1},
+		oidBlob:   {schema: schemaPGCatalog, name: "blob", kind: 'd', length: -1, baseOID: oidBytea},
+		oidBinary: {schema: schemaSys, name: sysTypeBinary, kind: 'b', length: -1},
+		oidVarBin: {schema: schemaSys, name: sysTypeVarbinary, kind: 'b', length: -1},
+	}}
+	connection := &conn{catalog: catalog, mode: ModeMySQL}
+	cases := []struct {
+		name     string
+		oids     []uint32
+		prefix   string
+		verified bool
+	}{
+		{"bytea", []uint32{oidBytea}, `\x`, true},
+		{"blob domain over bytea", []uint32{oidBlob}, `\x`, true},
+		{"sys binary", []uint32{oidBinary}, "0x", true},
+		{"sys varbinary", []uint32{oidVarBin}, "0x", true},
+		{"text", []uint32{oidText}, "", true},
+		{"opaque", []uint32{oidOpaque}, "", false},
+		{"no target", nil, "", false},
+	}
+	for _, testCase := range cases {
+		prefix, verified := connection.bytesTextPrefix(0, testCase.oids)
+		if prefix != testCase.prefix || verified != testCase.verified {
+			t.Errorf("%s: bytesTextPrefix = %q %t, want %q %t", testCase.name, prefix, verified, testCase.prefix, testCase.verified)
+		}
+	}
+	if prefix, verified := connection.bytesTextPrefix(1, []uint32{oidBytea}); prefix != "" || verified {
+		t.Errorf("index past the target list = %q %t, want no verified target", prefix, verified)
+	}
+}

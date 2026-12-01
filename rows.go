@@ -140,7 +140,9 @@ func (r *rows) ColumnTypeNullable(_ int) (bool, bool) {
 
 // ColumnTypeLength returns the declared character length of a character type.
 // sql.ColumnType.Length is a character count, so a fixed-width type's byte size
-// (int8, bool, timestamptz, ...) and an unbounded type both report unknown.
+// (int8, bool, timestamptz, ...) and an unbounded type both report unknown. An
+// unbounded text/bytea reports unknown rather than math.MaxInt64 so a caller
+// that treats the flag as a limit never sees a fabricated one.
 func (r *rows) ColumnTypeLength(index int) (int64, bool) {
 	column := r.columns[index]
 	info, known := r.conn.typeMetadata(column.TypeOID)

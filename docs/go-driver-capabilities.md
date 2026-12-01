@@ -7,7 +7,7 @@
 ## Reading Guide
 
 - Mode is a server compatibility property. Its exact instance/database scope is release-specific evidence (V14); no unverified DBCOMPATIBILITY syntax is required. The DSN declares/validates semantics, never changes mode.
-- wireProtocol=pg is default; mysql is explicit conditional M5. No automatic handshake selection, reconnect or port fallback.
+- wire_protocol=pg is default; mysql is explicit conditional M5. No automatic handshake selection, reconnect or port fallback.
 - PG catalog is a qualified server capture; static SDK OID tables are research only. Product identity and supported release capabilities are separate from a PostgreSQL-style kernel version.
 - P0/P1 are required for features/profiles included in the release manifest; P1 may use only an explicitly specified safe limitation. P2 may be excluded/deferred with reason; an enabled P2 success claim requires the same applicable proof. V8, M5 and deferred COPY/auth extensions are outside the initial PG release until separately accepted.
 - TLS live acceptance is deferred by operator decision (O8): the reference deployment has no TLS listener, so F-804/F-805 stay offline-only proof and V8 cannot be closed on it. The TLS code path stays implemented and tested offline; no plaintext fallback and no support claim is derived from that.
@@ -27,7 +27,7 @@ DSN parsing, bounded PG-wire framing, a scripted offline peer, the startup excha
 | F-105 | TCP keepalive | P2 | offline | OS-specific settings; explicit unsupported error until implemented | done | done | n/a |
 | F-106 | Multiple hosts and target_session_attrs | P2 | live | Separate opt-in target-selection policy; no protocol or port fallback | done | done | accepted |
 | F-107 | Environment-variable fallback (`KINGBASE_*`) | P2 | offline | explicit parameters win; names are case-insensitive | done | done | n/a |
-| F-108 | Parameter-name normalization | P0 | offline | lowercase + strip `_`, so `connect_timeout`/`connectTimeout` collapse; explicit aliases: `compatibilityMode` ← `compatibleMode`, `mode`, `databaseMode` | done | done | n/a |
+| F-108 | Parameter-name normalization | P0 | offline | lowercase + strip `_`, so `connect_timeout`/`connectTimeout` collapse; explicit aliases: `compatibility_mode` ← `compatible_mode`, `mode`, `database_mode` | done | done | n/a |
 | F-109 | Case-insensitive enum values | P0 | offline | `MYSQL` / `MySQL` / `mysql` equivalent | done | done | n/a |
 | F-110 | Values that keep their case | P0 | offline | `user`, `password`, `dbname`, paths, runtime parameter values are not folded | done | done | n/a |
 | F-111 | URL percent-decoding | P0 | offline | `app%40tenant` → `app@tenant`, decode before folding | done | done | n/a |
@@ -157,11 +157,11 @@ DSN parsing, bounded PG-wire framing, a scripted offline peer, the startup excha
 
 ## 12. MySQL Transport Backend (conditional)
 
-For deployments whose native MySQL endpoint is established by V12/V15 (Architecture Appendix C). Packaging and compatibility names do not prove listener availability. Selected only by explicit wireProtocol=mysql; excluded from initial PG release.
+For deployments whose native MySQL endpoint is established by V12/V15 (Architecture Appendix C). Packaging and compatibility names do not prove listener availability. Selected only by explicit wire_protocol=mysql; excluded from initial PG release.
 
 | ID | Capability | Priority | Verification | Notes | Impl | Offline | Live |
 |---|---|---|---|---|---|---|---|
-| F-240 | Explicit transport selection | P1 | offline | wireProtocol=mysql only; default pg; no auto/peek/reconnect; unsupported backend clear error | done | done | n/a |
+| F-240 | Explicit transport selection | P1 | offline | wire_protocol=mysql only; default pg; no auto/peek/reconnect; unsupported backend clear error | done | done | n/a |
 | F-241 | MySQL handshake/capability negotiation | P1 | both | Implemented flags only; multi-results and PS multi-results separate; charset, AuthSwitch/MoreData, bounded header | todo | pending | pending |
 | F-242 | MySQL auth plugins | P1 | both | Verified native/caching_sha2 paths; protected full auth, no downgrade or unverified key retrieval | todo | pending | pending |
 | F-243 | MySQL in-band TLS | P1 | both | Independent SSLRequest/handshake/trust acceptance; same configured CA policy, no plaintext fallback | todo | pending | pending |

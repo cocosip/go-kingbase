@@ -40,7 +40,7 @@ scope and acceptance:
 
 - PG-wire V9 profiles are the first-release target. V8 and the native MySQL
   transport are separate, later acceptance scopes.
-- `compatibilityMode` declares client semantics and is validated against the
+- `compatibility_mode` declares client semantics and is validated against the
   server; it never changes the server mode. The type catalog is read from the
   server at connect time; there is no user-selected product version and no
   built-in OID table.

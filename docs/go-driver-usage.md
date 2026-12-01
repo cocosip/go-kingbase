@@ -42,7 +42,8 @@ if err := db.QueryRowContext(ctx, `SELECT $1::pg_catalog.text`, "kingbase").Scan
 
 Both DSN shapes are accepted: `key=value` pairs and a `postgres://`-style URL. Parameter names are
 case-insensitive and ignore underscores, so `connect_timeout` and `connectTimeout` are the same
-parameter.
+parameter. This document writes the lowercase snake_case form, which is also the lib/pq spelling
+where a key exists; `compatibilityMode` and `compatibility_mode` therefore describe one key.
 
 `sslmode` defaults to `require`, matching a TLS-first posture: connecting to a listener that offers
 no TLS fails until you pass `sslmode=disable`. The driver never falls back from TLS to plaintext.
@@ -126,17 +127,18 @@ var tags kingbase.Array[string]
 err := db.QueryRowContext(ctx, `SELECT ARRAY['a','b']::text[]`).Scan(&tags)
 ```
 
-A `[]byte` argument is written according to its resolved target: the bytea hex literal
-`\x<hex>` for `bytea` (and the `blob` domain over it) and `0x<hex>` for the variable-length
-MySQL/SQL Server `binary`/`varbinary` types, whose fixed-width forms stay opaque and use the
-binary parameter format. Without a declared target the bytes stay text while they are valid UTF-8
+A `[]byte` argument is written according to its resolved target: the bytea hex literal `\x<hex>`
+for `bytea` (and the `blob` domain over it) and `0x<hex>` for the sys `binary`/`varbinary` shapes
+this driver verifies. Without a declared target the bytes stay text while they are valid UTF-8
 without a NUL byte or a backslash (a bytea target would read its text input as the escape format)
 and switch to the binary parameter format otherwise, so an arbitrary payload reaches a binary
 column without a cast and without `binary_parameters`. A `[]byte` written to a verified text column
 keeps its raw text spelling; COPY text values always keep the literal spelling.
 
 `sql.ColumnType.Length` reports a character count: a declared length for `varchar`/`char`, and
-`(0,false)` for fixed-width and unbounded types (never the catalog byte width).
+`(0,false)` for fixed-width and unbounded types (never the catalog byte width). Reporting unknown
+for an unbounded `text`/`bytea` instead of `math.MaxInt64` is deliberate: a caller that treats
+`ok` as a limit never sees a fabricated one.
 
 A type-changing DDL on a live connection does not refresh that connection's snapshot; open a new
 physical connection when typed access must follow the change.
@@ -236,8 +238,8 @@ scoped to the released PG-wire target: a `defer` row is an explicit non-promise,
 |---|---|---|
 | `sql.Open("kingbase", dsn)` and blank import registration | keep | The driver name remains `kingbase`; the module registers it in `init`. |
 | `host`, `port`, `user`, `password`, `database` | keep | DSN, URL and environment forms normalize through `ParseConfig`; the conventional port is only a default. |
-| `compatibilityMode` / `compatible_mode` / `mode` / `databaseMode` | keep | Aliases declare client semantics only; verified server evidence wins and a conflict fails at connect. |
-| `wireProtocol` | keep | `pg` is the supported transport; `mysql` fails clearly until M5 ships. There is no auto value. |
+| `compatibility_mode` / `compatible_mode` / `mode` / `database_mode` | keep | Aliases declare client semantics only; verified server evidence wins and a conflict fails at connect. |
+| `wire_protocol` | keep | `pg` is the supported transport; `mysql` fails clearly until M5 ships. There is no auto value. |
 | `sslmode`, certificate paths | keep | `require`, `verify-ca`, `verify-full`, `disable`; missing trust material is an error, never a plaintext fallback. |
 | `binary_parameters` | keep | Applies to server-prepared parameters and verified explicit `$n::pg_catalog.type` targets; raw bytes without a target stay text plus server inference. |
 | `get_last_insert_id` / `get_auto_increment_id` | replace | Restricted opt-in generated-ID capture; `LastInsertId` returns a typed unavailable/overflow error, never zero. |
