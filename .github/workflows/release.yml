@@ -24,7 +24,10 @@ jobs:
           {
             echo "## What's Changed"
             echo
-            git log "${PREV_TAG}..HEAD" --pretty=tformat:"- %s" --no-merges
+            # Keep @handles in a commit subject from pinging that GitHub user:
+            # an HTML comment stops the mention token without changing the text.
+            git log "${PREV_TAG}..HEAD" --pretty=tformat:"- %s" --no-merges |
+              sed -E 's/@([A-Za-z0-9_-]+)/@<!-- -->\1/g'
             echo
             echo "**Full Changelog**: https://github.com/${{ github.repository }}/compare/${PREV_TAG}...${CURR_TAG}"
           } > CHANGELOG_BODY.md
