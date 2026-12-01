@@ -254,7 +254,7 @@ These are requested target profiles, not a support list. Exact product/edition/r
 For every scoped (feature,profile) pair with live/both verification, the default was pending; the
 override records below carry the accepted set. Each record names the profile, the covering live
 test, the artifact (`live/artifacts/<mode>/`, local and gitignored), the capture time
-(2026-11-26T06:22Z), the driver revision recorded in each artifact and the role (`system` for the suite, plus a
+(recorded in the artifact), the driver revision recorded in each artifact and the role (`system` for the suite, plus a
 temporary ordinary login for the V2 capture). Aggregate Live is accepted for this profile only
 under the scope limits recorded in the [live acceptance record](go-driver-development.md#96-scope-limits).
 
@@ -278,7 +278,7 @@ records each environment-blocked proof.
 | F-302, F-303, F-305, F-309 | `TestLiveModeTypeCodecs`, `TestLiveBinaryParameters` | all four |
 | F-304 | `TestLiveArraysAndBinaryPrepared` | pg/oracle/mysql; the SQLServer listener rejects the PG `ARRAY[]` literal (recorded) |
 | F-308 | `TestLiveColumnMetadata` | all four |
-| F-401, F-403, F-404, F-408 | `TestLiveSmoke`, `TestLiveTransactionPreparedAndNamed`, `TestLiveNumInputSQLServer`, `TestLiveModePlaceholderAndQuoting` | all four |
+| F-401, F-403, F-404, F-408 | `TestLiveSmoke`, `TestLiveTransactionPreparedAndNamed`, `TestLiveNumInputSQLServer`, `TestLiveModePlaceholderAndQuoting`, `TestLiveManyParameters` (200 explicit binds), `TestLiveUnicodeIdentifiers` (multibyte quoted identifier and value) | all four |
 | F-405 | `TestLiveBinaryParameters` | all four |
 | F-406 | `TestLiveMultipleResultSets` | all four |
 | F-407 | `TestLiveCancelAndRecovery` | all four |
@@ -288,14 +288,14 @@ records each environment-blocked proof.
 | F-601, F-602, F-603 | `TestLiveGeneratedID`, `TestLiveMySQLGeneratedID` | pg and mysql forms |
 | F-605 | `TestLiveSequenceOwnership` | all four |
 | F-701 | `TestLiveTransactionOptions`, `TestLiveReadOnlyTransactionEnforcement`, `TestLiveTransactionPreparedAndNamed` | all four |
-| F-702 | `TestLiveCopyInAndCursor` | all four |
+| F-702 | `TestLiveCopyInAndCursor`, `TestLiveLargePayloadRoundTrip` (20-row × 128 KiB batch beyond the flush buffer, 1.8 MiB text and 1 MiB bytea parameter round trip) | all four |
 | F-703 | `TestLiveListenerNotification` | pg |
 | F-704 | `TestLiveNoticeHandler` | all four |
 | F-801 / F-803 | none | pending: those auth methods are not enabled on this deployment |
 | F-802 | every live connection authenticated with `scram-sha-256` | all four (enabled method set) |
 | F-804, F-805, F-243 | offline only | pending: live TLS is deferred by O8 (no TLS listener) |
-| F-901, F-903 | `TestLiveServerErrorFields` | all four |
-| F-1104 | `TestLiveCrossModeConcurrency` (two DSNs, `-race`, 8 workers per pool) | all four pairs run (pg+oracle, pg+mysql, mysql+sqlserver) |
+| F-901, F-903 | `TestLiveServerErrorFields`, `TestLiveBackendTerminationRecovery` (server-side kill: next command fails, no replay, fresh connection works) | all four |
+| F-1104 | `TestLiveCrossModeConcurrency` (two DSNs, `-race`, 8 workers per pool), `TestLivePoolConcurrency` (four-connection pool, 8 workers × 20 queries) | all four pairs run (pg+oracle, pg+mysql, mysql+sqlserver) |
 | F-706 | `TestLiveCopyOut` (chunk stream, `KBCOPY` binary header, error recovery, `Exec` rejection) | all four |
 | F-115 | `TestLiveCheckoutResetRollsBackTransaction` (pinned `Conn` reset before reuse) | all four |
 | F-1103 | the recorded four-mode acceptance command and its `evidence-<mode>.json` artifacts | all four |
