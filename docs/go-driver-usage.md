@@ -145,10 +145,12 @@ tx.Commit()
 // Typed binary import: values are encoded with the storage type the catalog reports.
 stmt, _ = tx.PrepareContext(ctx, kingbase.CopyInBinary("orders", "id", "name"))
 stmt.ExecContext(ctx, int64(2), "second")
+stmt.ExecContext(ctx) // finish the stream
 
 // Raw binary import: the caller supplies the already encoded chunks.
 stmt, _ = tx.PrepareContext(ctx, kingbase.CopyInRawBinary("orders", "id", "name"))
 stmt.ExecContext(ctx, payloadChunk)
+stmt.ExecContext(ctx) // finish the stream
 ```
 
 `CopyIn` requires a transaction. `CopyInBinary` encodes each value from the storage type the

@@ -121,7 +121,7 @@ flowchart TD
 
 ### 3.1 Evidence boundaries and server identity
 
-- Inspected SDKs use PG-v3 messages. Sample PG-style values such as 12.1/120001 do not prove that every V8/V9 release has identical kernel, protocol extensions or authentication.
+- Inspected SDKs use PG-v3 messages. Sample PG-style kernel values do not prove that every V8/V9 release has identical kernel, protocol extensions or authentication.
 - Record raw server_version/server_version_num when supplied and raw product release from a bounded verified version query. SELECT version() is a candidate for V16; do not invent a product function. Preserve unparsed strings and report unknown fields. A required but unestablished identity prevents acceptance of that profile.
 - Sampled official mode documentation describes instance-initialization selection. Do not assert CREATE DATABASE ... DBCOMPATIBILITY support or mutable per-database modes without release-specific evidence. Read through the intended target connection without inferring where the mode is stored. V14 checks scope without requiring unsupported DDL.
 - compatibilityMode declares client semantics; it never changes the server mode. Startup/verified-query evidence is authoritative; a conflicting explicit declaration fails. If discovery is unavailable, an explicit declaration is allowed only as labelled unverified fallback, subject to identity/catalog requirements (§9).
@@ -315,7 +315,7 @@ One physical Connect budget (§4) covers every step. Select protocol from config
 4. PG loads qualified type metadata (§5); MySQL uses separately verified native bootstrap/field policies (Appendix C).
 5. Build context, check Connector mode consistency, confirm idle transaction/protocol state, clear temporary deadlines and publish the connection.
 
-Failure closes the physical connection. If a profile's required identity cannot be established, return an initialization/unsupported-profile error; an unparsed product string may be retained, but must not fabricate a release or activate unverified rules. A reported 12.1 alone does not establish an accepted profile. Tests include fast auth followed by stalled identity/catalog queries and failure after partial initialization.
+Failure closes the physical connection. If a profile's required identity cannot be established, return an initialization/unsupported-profile error; an unparsed product string may be retained, but must not fabricate a release or activate unverified rules. A reported kernel number alone does not establish an accepted profile. Tests include fast auth followed by stalled identity/catalog queries and failure after partial initialization.
 
 ### 9.1 Mode discovery
 
@@ -389,7 +389,7 @@ A command issued while a previous result set is still open finishes that result 
 - Configuration/protocol/catalog/timeout/cancel/conversion errors wrap the real cause. Redact credentials in URL/libpq/options/callback diagnostics. Protocol samples are capped headers, never auth payloads.
 - Separate connection validity from permission to retry. Track whether request bytes may have reached the server. After possible execution, return the original/execution-uncertain error without wrapping or matching driver.ErrBadConn; mark invalid so Validator prevents reuse. A truncated INSERT reply must not cause replay.
 - ErrBadConn is restricted to retry-safe pre-execution or reset/validation boundaries under R2. Connect/Open return concrete initialization errors, never ErrBadConn. No command/transaction/commit replay after uncertain execution.
-- F-1001 exposes configured protocol, declared/resolved/observed mode, modeSource/modeVerified, raw kernel/product strings, identity status and accepted profile through a documented Connector/sql.Conn.Raw accessor. Do not hardcode 12.1 or deliberately discard product release.
+- F-1001 exposes configured protocol, declared/resolved/observed mode, modeSource/modeVerified, raw kernel/product strings, identity status and accepted profile through a documented Connector/sql.Conn.Raw accessor. Do not hardcode a kernel number or deliberately discard the product release.
 
 ## 12. Authentication and TLS
 
@@ -593,4 +593,4 @@ References were reviewed on 2026-11-24. Go interface/protocol specifications est
 | R7 | [MySQL stored-program results](https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_command_phase_sp.html) | multi-result capability/completion rules; not permission to enable multi-statements |
 | R8 | [Kingbase official Go guide](https://help.kingbase.com.cn/v9/development/client-interfaces/go/go-1.html) | official Go documentation entry; OUT branches are verified in local source below, not attributed to a nonexistent example page |
 
-Local owning evidence: .source-code/KingbaseES_V009R003C018B0003_GOLANG/golang/kingbase.com/gokb/{ssl.go,ssl_permissions.go,conn_go18.go,conn.go,copy.go,array.go,notice.go,encode.go}; R004 counterpart corroborates TLS. TLS require-with-root and private-key-only checks are in ssl.go/ssl_permissions.go; BeginTx defaults/read-only are in conn_go18.go; CopyInSchema returns SQL in copy.go; conn.go contains explicit mysql OUT handling (including BIT). Locate routine samples in the installed official package and record their exact path/hash in V5 before asserting compatibility. Do not present a source example as a successful live test.
+Local owning evidence: the sampled vendor trees under `.source-code/` (`golang/kingbase.com/gokb/` in each) — {ssl.go,ssl_permissions.go,conn_go18.go,conn.go,copy.go,array.go,notice.go,encode.go} — with the other sampled branches corroborating TLS. TLS require-with-root and private-key-only checks are in ssl.go/ssl_permissions.go; BeginTx defaults/read-only are in conn_go18.go; CopyInSchema returns SQL in copy.go; conn.go contains explicit mysql OUT handling (including BIT). Locate routine samples in the installed official package and record their provenance in the V5 evidence before asserting compatibility. Do not present a source example as a successful live test.
