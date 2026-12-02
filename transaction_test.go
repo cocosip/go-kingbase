@@ -100,6 +100,25 @@ func TestBeginCommit(t *testing.T) {
 	_ = physical.Close()
 }
 
+// TestCommitRolledBackTransactionReportsError covers the server's answer to a
+// COMMIT inside an aborted transaction: the completion tag is ROLLBACK, so the
+// caller must learn that nothing was committed instead of seeing success.
+func TestCommitRolledBackTransactionReportsError(t *testing.T) {
+	srv := startTransactionPeer(t, testBeginSQL, "ROLLBACK")
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	txn, err := physical.BeginTx(context.Background(), driver.TxOptions{})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if err := txn.Commit(); !errors.Is(err, ErrTransactionRolledBack) {
+		t.Errorf("Commit error = %v, want ErrTransactionRolledBack", err)
+	}
+	_ = physical.Close()
+}
+
 func TestBeginRollback(t *testing.T) {
 	srv := startTransactionPeer(t, testBeginSQL, "ROLLBACK")
 	physical, err := connectPeer(t, srv, "")

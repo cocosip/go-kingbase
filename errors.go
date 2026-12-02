@@ -23,6 +23,12 @@ var ErrLastInsertIDOverflow = errors.New("kingbase: LastInsertId overflows int64
 // usable after the rows are closed/drained.
 var ErrValueConversion = errors.New("kingbase: unsupported result value")
 
+// ErrTransactionRolledBack reports that the server answered COMMIT with a
+// ROLLBACK completion tag, which it does when the transaction had already
+// failed. The statements in that transaction are not committed, so a caller
+// must not treat the work as durable.
+var ErrTransactionRolledBack = errors.New("kingbase: transaction was rolled back by the server")
+
 // Error is a server error response, including Kingbase extensions. Use
 // errors.As to inspect it:
 //

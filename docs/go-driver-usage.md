@@ -72,7 +72,7 @@ no TLS fails until you pass `sslmode=disable`. The driver never falls back from 
 | `target_session_attrs` | `any`, `read-write`, `read-only` | `any` | opt-in multi-host target selection |
 | `binary_parameters` | boolean | `false` | send parameters in binary form where the target type is known |
 | `disable_prepared_binary_result` | boolean | `false` | keep prepared results in text form |
-| `get_last_insert_id` | boolean | `false` | PG-mode generated-ID capture; alias `get_auto_increment_id` |
+| `get_last_insert_id` | boolean | `false` | generated-ID capture in every compatibility mode; alias `get_auto_increment_id`. While enabled, an `INSERT` whose target has no verifiable generated column is rejected before it is sent, so the option is for workloads whose inserts do return an ID |
 
 Unknown parameters fail at `sql.Open` instead of being ignored. The same names can come from the
 environment with a `KINGBASE_` prefix (`KINGBASE_HOST`, `KINGBASE_PASSWORD`,

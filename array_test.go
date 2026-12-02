@@ -388,9 +388,11 @@ func TestArrayRoundTripPreservesShape(t *testing.T) {
 	}
 }
 
-// TestArrayPreparedResultFormatContract pins both prepared-statement result
-// modes: the default binary response cannot be parsed as text, while the
-// documented text option scans normally.
+// TestArrayPreparedResultFormatContract pins the prepared-statement result
+// contract for arrays. An array has no verified binary decoder, so the driver
+// never asks for one: even a server that answers with a binary payload is
+// rejected with a named error instead of being misparsed, and the documented
+// text option scans normally.
 func TestArrayPreparedResultFormatContract(t *testing.T) {
 	binaryPayload := []byte{
 		0, 0, 0, 1, // one dimension
@@ -401,20 +403,21 @@ func TestArrayPreparedResultFormatContract(t *testing.T) {
 		0, 0, 0, 4, 0, 0, 0, 2,
 	}
 	cases := []struct {
-		name    string
-		config  string
-		format  int16
-		payload []byte
-		wantErr string
+		name       string
+		config     string
+		format     int16
+		payload    []byte
+		wantErr    string
+		wantBinary bool
 	}{
-		{"binary rejected", "", 1, binaryPayload, "binary array values"},
-		{"text option", "disable_prepared_binary_result=true", 0, []byte(`{1,2}`), ""},
+		{"binary payload rejected", "", 1, binaryPayload, "binary array values", false},
+		{"text option", "disable_prepared_binary_result=true", 0, []byte(`{1,2}`), "", false},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			var statementName string
 			srv := testpeer.Start(t, func(peer *testpeer.Conn) {
-				servePreparedArrayResult(peer, &statementName, testCase.format, testCase.payload)
+				servePreparedArrayResult(peer, &statementName, testCase.format, testCase.payload, testCase.wantBinary)
 			})
 
 			db := sql.OpenDB(&Connector{cfg: peerConfig(t, srv, testCase.config)})
@@ -446,7 +449,7 @@ func TestArrayPreparedResultFormatContract(t *testing.T) {
 
 // servePreparedArrayResult scripts one prepared array select, its configured
 // result format, the statement Close and the final Terminate.
-func servePreparedArrayResult(peer *testpeer.Conn, statementName *string, format int16, payload []byte) {
+func servePreparedArrayResult(peer *testpeer.Conn, statementName *string, format int16, payload []byte, wantBinary bool) {
 	if !startupOK(peer) {
 		return
 	}
@@ -481,7 +484,10 @@ func servePreparedArrayResult(peer *testpeer.Conn, statementName *string, format
 		peer.Errorf("Bind = %q/%q formats %v params %q err %v", bound, name, paramFormats, params, err)
 		return
 	}
-	if format == 1 {
+	// An array column has no verified binary decoder, so the driver must ask for
+	// text regardless of the option; asking for binary would return bytes the
+	// scanner cannot read.
+	if wantBinary {
 		if len(resultFormats) != 1 || resultFormats[0] != 1 {
 			peer.Errorf("Bind result formats = %v, want binary", resultFormats)
 			return

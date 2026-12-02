@@ -27,6 +27,14 @@ type rows struct {
 	ready      bool
 	closed     bool
 	resultSets int
+	// pending reports that the response was already read past this set's
+	// completion, so the next set (possibly an empty one) is known to follow.
+	pending        bool
+	pendingColumns []wire.ColumnDescription
+	// terminalErr is the server error that ended the response. It is reported
+	// by Next and again by NextResultSet, so a caller that only iterates rows
+	// and one that advances result sets both see it.
+	terminalErr error
 }
 
 var (
@@ -219,7 +227,11 @@ func (r *rows) Next(dest []driver.Value) error {
 			return nil
 		case wire.MsgCommandComplete, wire.MsgEmptyQueryResponse:
 			r.finished = true
-			return io.EOF
+			// Read on to learn what the response does next. A trailing server
+			// error belongs to this call, so a caller that only iterates
+			// Next and checks Err must still see it instead of losing it in
+			// Close. A following RowDescription becomes the pending set.
+			return r.finishResultSet()
 		case wire.MsgErrorResponse:
 			r.finished = true
 			return serverError(payload)
@@ -245,17 +257,96 @@ func (r *rows) Next(dest []driver.Value) error {
 	}
 }
 
-// HasNextResultSet reports whether another result set may follow. The
-// response terminator is only observed by reading, so this stays optimistic
-// until ReadyForQuery arrives or the row stream ends.
+// HasNextResultSet reports whether another result set follows. The current set
+// is read past its completion before Next returns io.EOF, so this answer is
+// known rather than optimistic: database/sql only auto-closes a result whose
+// response really ended.
 func (r *rows) HasNextResultSet() bool {
-	return !r.closed && !r.ready
+	return !r.closed && (!r.ready || r.pending)
+}
+
+// finishResultSet reads past this set's completion so the caller learns what
+// the response does next: a trailing server error, a following result set, the
+// end of the response, or another message that must fail closed. It returns
+// io.EOF when the set ended; a trailing error is returned instead of hidden.
+func (r *rows) finishResultSet() error {
+	for {
+		typ, payload, err := r.conn.reader.ReadMessage()
+		if err != nil {
+			r.fail()
+			return uncertain(fmt.Errorf("kingbase: read result set end: %w", err))
+		}
+		if handled, err := r.conn.handleAsync(typ, payload); handled {
+			if err != nil {
+				r.fail()
+				return uncertain(err)
+			}
+			continue
+		}
+		switch typ {
+		case wire.MsgRowDescription:
+			columns, err := wire.DecodeRowDescription(payload)
+			if err != nil {
+				r.fail()
+				return uncertain(fmt.Errorf("kingbase: malformed RowDescription: %w", err))
+			}
+			if r.resultSets >= maxResultSets {
+				r.fail()
+				return uncertain(fmt.Errorf("kingbase: response has more than %d result sets", maxResultSets))
+			}
+			r.pending = true
+			r.pendingColumns = columns
+			return io.EOF
+		case wire.MsgCommandComplete, wire.MsgEmptyQueryResponse:
+			if r.resultSets >= maxResultSets {
+				r.fail()
+				return uncertain(fmt.Errorf("kingbase: response has more than %d result sets", maxResultSets))
+			}
+			// A statement without columns: another set follows without a
+			// description of its own.
+			r.pending = true
+			r.pendingColumns = nil
+			return io.EOF
+		case wire.MsgReadyForQuery:
+			r.ready = true
+			if err := r.conn.setTxStatus(payload); err != nil {
+				r.fail()
+				return uncertain(err)
+			}
+			r.conn.endCommand()
+			return io.EOF
+		case wire.MsgErrorResponse:
+			err := serverError(payload)
+			r.terminalErr = err
+			return err
+		case wire.MsgCopyInResponse, wire.MsgCopyOutResponse, wire.MsgCopyData, wire.MsgCopyDone:
+			r.fail()
+			return uncertain(errUnexpectedCopyResponse)
+		default:
+			r.fail()
+			return uncertain(fmt.Errorf("kingbase: unexpected message %q after a result set", typ))
+		}
+	}
 }
 
 // NextResultSet advances to the next result set of a multi-statement response.
 // It drains an unconsumed set first and returns io.EOF after ReadyForQuery.
 func (r *rows) NextResultSet() error {
-	if r.closed || r.ready {
+	if r.closed {
+		return io.EOF
+	}
+	if r.terminalErr != nil {
+		return r.terminalErr
+	}
+	if r.pending {
+		r.resetColumns(r.pendingColumns)
+		r.pendingColumns = nil
+		r.pending = false
+		r.finished = false
+		r.resultSets++
+		return nil
+	}
+	if r.ready {
 		return io.EOF
 	}
 	for {

@@ -99,12 +99,21 @@ func (c *conn) finishTransaction(command string) error {
 	if c.netConn == nil {
 		return driver.ErrBadConn
 	}
-	if _, err := c.ExecContext(context.Background(), command, nil); err != nil {
+	commandResult, err := c.ExecContext(context.Background(), command, nil)
+	if err != nil {
 		return err
 	}
 	if c.txStatus != wire.StatusIdle {
 		c.retire()
 		return fmt.Errorf("kingbase: transaction did not close after %s", command)
+	}
+	// The server answers COMMIT in a failed transaction with a ROLLBACK
+	// completion tag. Reporting that as a successful commit would tell the
+	// caller its writes are durable when they were discarded.
+	if completed, ok := commandResult.(*result); ok &&
+		strings.HasPrefix(strings.ToUpper(command), "COMMIT") &&
+		strings.HasPrefix(strings.ToUpper(completed.tag), "ROLLBACK") {
+		return fmt.Errorf("%w: %s", ErrTransactionRolledBack, command)
 	}
 	return nil
 }

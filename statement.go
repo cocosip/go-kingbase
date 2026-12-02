@@ -37,7 +37,11 @@ type stmt struct {
 	// autoIDErr is reported only by Exec, leaving Query with explicit RETURNING
 	// usable when automatic capture is enabled.
 	autoIDErr error
-	closed    bool
+	// resultFormats holds the per-column Bind result formats the Describe
+	// reported, so a prepared result returns the same Go types a direct query
+	// does instead of forcing binary for every column.
+	resultFormats []int16
+	closed        bool
 }
 
 // Prepare prepares a statement on the connection.
@@ -88,7 +92,7 @@ func (c *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, e
 		c.retire()
 		return nil, c.classifyCommandError(err)
 	}
-	paramOIDs, err := c.readPrepared()
+	paramOIDs, columns, err := c.readPrepared()
 	if err != nil {
 		return nil, c.classifyCommandError(err)
 	}
@@ -100,6 +104,7 @@ func (c *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, e
 		query:          query,
 		generatedQuery: generatedQuery,
 		autoIDErr:      autoIDErr,
+		resultFormats:  c.resultFormats(columns),
 	}, nil
 }
 
@@ -122,45 +127,55 @@ func (c *conn) writeSteps(steps []wireStep) error {
 	return nil
 }
 
-// readPrepared consumes the Parse/Describe response through ReadyForQuery.
-func (c *conn) readPrepared() ([]uint32, error) {
+// readPrepared consumes the Parse/Describe response through ReadyForQuery. The
+// described result columns are retained: they decide each result's Bind format,
+// so a prepared statement returns the same Go type a direct one does.
+func (c *conn) readPrepared() ([]uint32, []wire.ColumnDescription, error) {
 	var paramOIDs []uint32
+	var columns []wire.ColumnDescription
 	for {
 		typ, payload, err := c.reader.ReadMessage()
 		if err != nil {
 			c.retire()
-			return nil, uncertain(fmt.Errorf("kingbase: read prepare response: %w", err))
+			return nil, nil, uncertain(fmt.Errorf("kingbase: read prepare response: %w", err))
 		}
 		if handled, err := c.handleAsync(typ, payload); handled {
 			if err != nil {
 				c.retire()
-				return nil, uncertain(err)
+				return nil, nil, uncertain(err)
 			}
 			continue
 		}
 		switch typ {
-		case wire.MsgParseComplete, wire.MsgNoData, wire.MsgRowDescription:
-			// Prepared successfully; the description itself is not retained.
+		case wire.MsgParseComplete, wire.MsgNoData:
+			// Prepared succeeded; NoData means the statement returns no columns.
+		case wire.MsgRowDescription:
+			described, err := wire.DecodeRowDescription(payload)
+			if err != nil {
+				c.retire()
+				return nil, nil, uncertain(fmt.Errorf("kingbase: malformed RowDescription: %w", err))
+			}
+			columns = described
 		case wire.MsgParameterDescription:
 			oids, err := wire.DecodeParameterDescription(payload)
 			if err != nil {
 				c.retire()
-				return nil, uncertain(fmt.Errorf("kingbase: malformed ParameterDescription: %w", err))
+				return nil, nil, uncertain(fmt.Errorf("kingbase: malformed ParameterDescription: %w", err))
 			}
 			paramOIDs = oids
 		case wire.MsgErrorResponse:
 			serverErr := serverError(payload)
-			return nil, commandError(serverErr, c.drainToReady())
+			return nil, nil, commandError(serverErr, c.drainToReady())
 		case wire.MsgReadyForQuery:
 			if err := c.setTxStatus(payload); err != nil {
 				c.retire()
-				return nil, uncertain(err)
+				return nil, nil, uncertain(err)
 			}
 			c.endCommand()
-			return paramOIDs, nil
+			return paramOIDs, columns, nil
 		default:
 			c.retire()
-			return nil, uncertain(fmt.Errorf("kingbase: unexpected message %q during prepare", typ))
+			return nil, nil, uncertain(fmt.Errorf("kingbase: unexpected message %q during prepare", typ))
 		}
 	}
 }
@@ -280,7 +295,7 @@ func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driv
 		return nil, err
 	}
 	s.conn.commandSent = true
-	if err := s.conn.bindAndExecute(s.name, params, formats, true, s.conn.resultFormats()); err != nil {
+	if err := s.conn.bindAndExecute(s.name, params, formats, true, s.resultFormats); err != nil {
 		s.conn.retire()
 		return nil, s.conn.classifyCommandError(err)
 	}
@@ -336,14 +351,49 @@ func legacyNamedValues(args []driver.Value) []driver.NamedValue {
 	return values
 }
 
-// resultFormats selects the Bind result format for prepared statements.
-// Binary results are the default, matching the
-// disable_prepared_binary_result option that turns them off.
-func (c *conn) resultFormats() []int16 {
+// resultFormats selects the Bind result format for prepared statements. The
+// verification level of each result column decides: only a column whose binary
+// layout the driver has proven is read as binary, so a prepared statement and a
+// direct one return the same Go type for the same column, and a type without a
+// binary output function is never asked for one. The vendor driver draws the
+// same line from a fixed OID allowlist.
+//
+// ponytail: columns are known only after Describe, so the prepared path asks
+// once more when the first row cannot decide the format; upgrade to a
+// Describe-then-Bind decision if that round trip ever shows up in profiles.
+func (c *conn) resultFormats(columns []wire.ColumnDescription) []int16 {
 	if c.cfg != nil && c.cfg.DisablePreparedBinaryResult {
 		return nil
 	}
-	return []int16{1}
+	formats := make([]int16, len(columns))
+	binary := 0
+	for i, column := range columns {
+		if c.binaryResultVerified(column.TypeOID) {
+			formats[i] = 1
+			binary++
+		}
+	}
+	switch {
+	case binary == 0:
+		// No column needs binary; an empty format list already means text, and
+		// it keeps the Bind message minimal.
+		return nil
+	case binary == len(columns):
+		// One format entry applies to every column, which is the compact form
+		// the server has always accepted from this driver.
+		return []int16{1}
+	}
+	return formats
+}
+
+// binaryResultVerified reports whether this column's binary layout has a proven
+// decoder, so requesting it cannot change the value the caller sees.
+func (c *conn) binaryResultVerified(oid uint32) bool {
+	schema, name, ok := c.codecName(oid)
+	if !ok {
+		return false
+	}
+	return binaryLayoutKnown(c.mode, schema, name)
 }
 
 var _ driver.NamedValueChecker = (*conn)(nil)

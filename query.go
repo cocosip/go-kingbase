@@ -547,6 +547,7 @@ func (c *conn) collectCommandResult(capture bool) (driver.Result, error) {
 				c.retire()
 				return nil, fmt.Errorf("kingbase: malformed CommandComplete: %w", err)
 			}
+			result.tag = tag
 			if affected, ok := parseCommandTag(tag); ok {
 				result.rowsAffected = affected
 			}
@@ -720,6 +721,10 @@ func (c *conn) drainCurrentResult() (bool, error) {
 // result is one command completion. A generated ID is captured only when the
 // caller requested it and the rewritten INSERT returned a row.
 type result struct {
+	// tag is the last command completion tag, kept so a caller can tell what the
+	// server actually did (COMMIT answered with ROLLBACK is a rolled-back
+	// transaction, not a committed one).
+	tag               string
 	rowsAffected      int64
 	lastInsertID      int64
 	lastInsertIDValid bool
