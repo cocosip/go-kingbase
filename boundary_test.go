@@ -184,6 +184,44 @@ func TestTimestamptzOffsetsAndPrecision(t *testing.T) {
 	}
 }
 
+// TestTimestamptzWideSessionYear covers the measured UTC+8 rendering of the last
+// valid instant: 9999-12-31T23:59:59Z is printed as a year-10000 wall clock, and
+// that local year must not hide the in-range instant it denotes.
+func TestTimestamptzWideSessionYear(t *testing.T) {
+	want := time.Date(9999, 12, 31, 23, 59, 59, 999999000, time.UTC)
+	for _, value := range []string{
+		"10000-01-01 07:59:59.999999+08",
+		"10000-01-01 07:59:59.999999+08:00",
+	} {
+		moment, err := parseTimestamptz(value, nil)
+		if err != nil {
+			t.Fatalf("parseTimestamptz(%q): %v", value, err)
+		}
+		if !moment.Equal(want) {
+			t.Errorf("parseTimestamptz(%q) = %v, want %v", value, moment.UTC(), want)
+		}
+	}
+
+	// The same instant in the measured MySQL-mode form: a session-zone wall clock
+	// without an offset needs the startup-reported zone to recover the instant.
+	zone := time.FixedZone("CST", 8*60*60)
+	moment, err := parseTimestamptz("10000-01-01 07:59:59.999999", zone)
+	if err != nil {
+		t.Fatalf("offset-less wide year: %v", err)
+	}
+	if !moment.Equal(want) {
+		t.Errorf("offset-less wide year = %v, want %v", moment.UTC(), want)
+	}
+
+	// The instant itself still decides the range: a real year-10000 instant and a
+	// BC form stay typed conversion errors.
+	for _, value := range []string{"10000-01-01 00:00:00+00", "10000-01-01 00:00:00-05:00", "0001-01-01 00:00:00+00 BC"} {
+		if _, err := parseTimestamptz(value, nil); !errors.Is(err, ErrValueConversion) {
+			t.Errorf("parseTimestamptz(%q) error = %v, want ErrValueConversion", value, err)
+		}
+	}
+}
+
 func TestNullBoolStandardScan(t *testing.T) {
 	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
 		if !startupOK(peer) {

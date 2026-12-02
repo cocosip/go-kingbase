@@ -829,213 +829,168 @@ func TestLastInsertIDPreparedReturningRejectsExec(t *testing.T) {
 	}
 }
 
-func TestLastInsertIDMySQLCapturesConnectionValue(t *testing.T) {
+// TestLastInsertIDCaptureRunsInEveryMode proves the generated-ID capture is one
+// catalog-resolved RETURNING path in every compatibility mode: the mode changes
+// the statement's semantics, never how the ID is read back. A post-exec
+// connection-scoped read is never used, so a mode whose INSERT does not set that
+// value cannot answer a misleading zero.
+func TestLastInsertIDCaptureRunsInEveryMode(t *testing.T) {
 	const insertSQL = "INSERT INTO t VALUES (1)"
-	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
-		if !startupOK(peer) {
-			return
-		}
-		payload, ok := expectMessage(peer, wire.MsgQuery)
-		if !ok {
-			return
-		}
-		statement, err := wire.DecodeQuery(payload)
-		if err != nil || statement != insertSQL {
-			peer.Errorf("Query = %q, err %v, want %q", statement, err, insertSQL)
-			return
-		}
-		if err := peer.CommandComplete("INSERT 0 1"); err != nil {
-			peer.Errorf("CommandComplete: %v", err)
-			return
-		}
-		if err := peer.ReadyForQuery(wire.StatusIdle); err != nil {
-			peer.Errorf("ReadyForQuery: %v", err)
-			return
-		}
-		payload, ok = expectMessage(peer, wire.MsgQuery)
-		if !ok {
-			return
-		}
-		statement, err = wire.DecodeQuery(payload)
-		if err != nil || statement != "SELECT LAST_INSERT_ID()" {
-			peer.Errorf("identity query = %q, err %v", statement, err)
-			return
-		}
-		if err := peer.RowDescription([]wire.ColumnDescription{
-			{Name: "last_insert_id", TypeOID: 20, TypeLen: 8, TypeMod: -1, Format: 0},
-		}); err != nil {
-			peer.Errorf("RowDescription: %v", err)
-			return
-		}
-		if err := peer.DataRow([][]byte{[]byte("41")}); err != nil {
-			peer.Errorf("DataRow: %v", err)
-			return
-		}
-		if err := peer.CommandComplete("SELECT 1"); err != nil {
-			peer.Errorf("CommandComplete: %v", err)
-			return
-		}
-		if err := peer.ReadyForQuery(wire.StatusIdle); err != nil {
-			peer.Errorf("ReadyForQuery: %v", err)
-			return
-		}
-		waitTerminate(peer)
-	})
-	physical, err := connectPeer(t, srv, "mode=mysql get_last_insert_id=yes")
-	if err != nil {
-		t.Fatalf("Connect: %v", err)
-	}
-	defer func() { _ = physical.Close() }()
-	result, err := physical.ExecContext(context.Background(), insertSQL, nil)
-	if err != nil {
-		t.Fatalf("ExecContext: %v", err)
-	}
-	if id, err := result.LastInsertId(); err != nil || id != 41 {
-		t.Errorf("LastInsertId = %d, %v, want 41", id, err)
-	}
-	if affected, err := result.RowsAffected(); err != nil || affected != 1 {
-		t.Errorf("RowsAffected = %d, %v, want 1", affected, err)
+	for _, mode := range []string{"pg", "mysql", "oracle", "sqlserver"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+				if !startupOK(peer) {
+					return
+				}
+				if !serveGeneratedMetadata(peer, [][5]string{{"id", "20", "a", "", ""}}) {
+					return
+				}
+				payload, ok := expectMessage(peer, wire.MsgQuery)
+				if !ok {
+					return
+				}
+				statement, err := wire.DecodeQuery(payload)
+				if err != nil || statement != insertSQL+` RETURNING "id"` {
+					peer.Errorf("INSERT = %q err %v", statement, err)
+					return
+				}
+				if !sendGeneratedResult(peer, "41", "INSERT 0 1") {
+					return
+				}
+				waitTerminate(peer)
+			})
+			physical, err := connectPeer(t, srv, "mode="+mode+" get_last_insert_id=yes")
+			if err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			defer func() { _ = physical.Close() }()
+			result, err := physical.ExecContext(context.Background(), insertSQL, nil)
+			if err != nil {
+				t.Fatalf("ExecContext: %v", err)
+			}
+			if id, err := result.LastInsertId(); err != nil || id != 41 {
+				t.Errorf("LastInsertId = %d, %v, want 41", id, err)
+			}
+			if affected, err := result.RowsAffected(); err != nil || affected != 1 {
+				t.Errorf("RowsAffected = %d, %v, want 1", affected, err)
+			}
+		})
 	}
 }
 
-func TestExactLastInsertIDOverflow(t *testing.T) {
-	if _, err := exactLastInsertID("9223372036854775808"); !errors.Is(err, ErrLastInsertIDOverflow) {
-		t.Errorf("overflow error = %v, want ErrLastInsertIDOverflow", err)
-	}
-	if id, err := exactLastInsertID("41"); err != nil || id != 41 {
-		t.Errorf("exact ID = %d, %v, want 41", id, err)
-	}
-	if _, err := exactLastInsertID("not-a-number"); !errors.Is(err, ErrLastInsertIDUnavailable) {
-		t.Errorf("malformed error = %v, want ErrLastInsertIDUnavailable", err)
+// TestGeneratedColumnTypeCoversModeIntegrals pins the generated-ID column types:
+// PG integers, a numeric identity (integral by construction), and the verified
+// mode integrals. A float, an opaque sys type or an unverified mode never
+// supplies an ID.
+func TestGeneratedColumnTypeCoversModeIntegrals(t *testing.T) {
+	for _, testCase := range []struct {
+		mode   CompatibilityMode
+		schema string
+		name   string
+		want   bool
+	}{
+		{ModePG, schemaPGCatalog, pgTypeInt2, true},
+		{ModePG, schemaPGCatalog, pgTypeInt4, true},
+		{ModePG, schemaPGCatalog, pgTypeInt8, true},
+		{ModePG, schemaPGCatalog, pgTypeTinyint, true},
+		{ModeOracle, schemaPGCatalog, pgTypeNumeric, true},
+		{ModeMySQL, schemaPGCatalog, pgTypeNumeric, true},
+		{ModePG, schemaPGCatalog, pgTypeFloat8, false},
+		{ModePG, schemaPGCatalog, pgTypeText, false},
+		{ModePG, "app", pgTypeInt8, false},
+		{ModeMySQL, schemaSys, pgTypeTinyint, true},
+		{ModeMySQL, schemaSys, "uint4", true},
+		{ModeMySQL, schemaSys, "uint8", true},
+		{ModeSQLServer, schemaSys, pgTypeTinyint, true},
+		{ModeSQLServer, schemaSys, pgTypeFloat8, false},
+		{ModeOracle, schemaSys, pgTypeTinyint, false},
+	} {
+		if got := generatedColumnType(testCase.mode, testCase.schema, testCase.name); got != testCase.want {
+			t.Errorf("generatedColumnType(%s, %s.%s) = %v, want %v",
+				testCase.mode, testCase.schema, testCase.name, got, testCase.want)
+		}
 	}
 }
 
-func TestLastInsertIDMySQLPreparedExec(t *testing.T) { //nolint:gocyclo // testpeer script reads linearly
+// TestLastInsertIDPreparedExecRunsInEveryMode proves a prepared INSERT is
+// rewritten at Parse time in every mode, so the ID never comes from a separate
+// statement that a compatibility mode may not have set.
+func TestLastInsertIDPreparedExecRunsInEveryMode(t *testing.T) { //nolint:gocyclo // testpeer script reads linearly
 	const insertSQL = "INSERT INTO t VALUES ($1)"
-	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
-		if !startupOK(peer) {
-			return
-		}
-		parsePayload, ok := expectMessage(peer, wire.MsgParse)
-		if !ok {
-			return
-		}
-		name, statement, _, err := wire.DecodeParse(parsePayload)
-		if err != nil || name != "kb_stmt_0" || statement != insertSQL {
-			peer.Errorf("Parse = %q (%q), err %v", name, statement, err)
-			return
-		}
-		describePayload, ok := expectMessage(peer, wire.MsgDescribe)
-		if !ok {
-			return
-		}
-		kind, described, err := wire.DecodeDescribe(describePayload)
-		if err != nil || kind != 'S' || described != name {
-			peer.Errorf("Describe = %q/%q, err %v", kind, described, err)
-			return
-		}
-		if _, ok := expectMessage(peer, wire.MsgSync); !ok {
-			return
-		}
-		_ = peer.WriteMessage(wire.MsgParseComplete, nil)
-		_ = peer.WriteMessage(wire.MsgParameterDescription, wire.EncodeParameterDescription([]uint32{23}))
-		_ = peer.WriteMessage(wire.MsgNoData, nil)
-		_ = peer.ReadyForQuery(wire.StatusIdle)
+	for _, mode := range []string{"pg", "mysql", "oracle", "sqlserver"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+				if !startupOK(peer) {
+					return
+				}
+				if !serveGeneratedMetadata(peer, [][5]string{{"id", "20", "a", "", ""}}) {
+					return
+				}
+				parsePayload, ok := expectMessage(peer, wire.MsgParse)
+				if !ok {
+					return
+				}
+				// Parse registers the caller's statement; the rewritten statement
+				// is sent at Exec so Query keeps the caller's RETURNING.
+				name, statement, _, err := wire.DecodeParse(parsePayload)
+				if err != nil || name != "kb_stmt_0" || statement != insertSQL {
+					peer.Errorf("Parse = %q (%q), err %v", name, statement, err)
+					return
+				}
+				describePayload, ok := expectMessage(peer, wire.MsgDescribe)
+				if !ok {
+					return
+				}
+				kind, described, err := wire.DecodeDescribe(describePayload)
+				if err != nil || kind != 'S' || described != name {
+					peer.Errorf("Describe = %q/%q, err %v", kind, described, err)
+					return
+				}
+				if _, ok := expectMessage(peer, wire.MsgSync); !ok {
+					return
+				}
+				_ = peer.WriteMessage(wire.MsgParseComplete, nil)
+				_ = peer.WriteMessage(wire.MsgParameterDescription, wire.EncodeParameterDescription([]uint32{23}))
+				_ = peer.WriteMessage(wire.MsgNoData, nil)
+				_ = peer.ReadyForQuery(wire.StatusIdle)
 
-		bindPayload, ok := expectMessage(peer, wire.MsgBind)
-		if !ok {
-			return
-		}
-		_, prepared, _, params, _, err := wire.DecodeBind(bindPayload)
-		if err != nil || prepared != name || len(params) != 1 {
-			peer.Errorf("Bind = %q/%d, err %v", prepared, len(params), err)
-			return
-		}
-		if _, ok := expectMessage(peer, wire.MsgExecute); !ok {
-			return
-		}
-		if _, ok := expectMessage(peer, wire.MsgSync); !ok {
-			return
-		}
-		_ = peer.WriteMessage(wire.MsgBindComplete, nil)
-		if err := peer.CommandComplete("INSERT 0 1"); err != nil {
-			peer.Errorf("CommandComplete: %v", err)
-			return
-		}
-		if err := peer.ReadyForQuery(wire.StatusIdle); err != nil {
-			peer.Errorf("ReadyForQuery: %v", err)
-			return
-		}
-
-		payload, ok := expectMessage(peer, wire.MsgQuery)
-		if !ok {
-			return
-		}
-		statement, err = wire.DecodeQuery(payload)
-		if err != nil || statement != "SELECT LAST_INSERT_ID()" {
-			peer.Errorf("identity query = %q, err %v", statement, err)
-			return
-		}
-		if err := peer.RowDescription([]wire.ColumnDescription{
-			{Name: "last_insert_id", TypeOID: 20, TypeLen: 8, TypeMod: -1, Format: 0},
-		}); err != nil {
-			peer.Errorf("RowDescription: %v", err)
-			return
-		}
-		if err := peer.DataRow([][]byte{[]byte("42")}); err != nil {
-			peer.Errorf("DataRow: %v", err)
-			return
-		}
-		if err := peer.CommandComplete("SELECT 1"); err != nil {
-			peer.Errorf("CommandComplete: %v", err)
-			return
-		}
-		if err := peer.ReadyForQuery(wire.StatusIdle); err != nil {
-			peer.Errorf("ReadyForQuery: %v", err)
-			return
-		}
-		waitTerminate(peer)
-	})
-	physical, err := connectPeer(t, srv, "mode=mysql get_last_insert_id=yes")
-	if err != nil {
-		t.Fatalf("Connect: %v", err)
-	}
-	defer func() { _ = physical.Close() }()
-	prepared, err := physical.PrepareContext(context.Background(), insertSQL)
-	if err != nil {
-		t.Fatalf("PrepareContext: %v", err)
-	}
-	execCtx, ok := prepared.(driver.StmtExecContext)
-	if !ok {
-		t.Fatalf("prepared statement does not implement StmtExecContext")
-	}
-	result, err := execCtx.ExecContext(context.Background(), []driver.NamedValue{{Ordinal: 1, Value: int64(1)}})
-	if err != nil {
-		t.Fatalf("ExecContext: %v", err)
-	}
-	if id, err := result.LastInsertId(); err != nil || id != 42 {
-		t.Errorf("LastInsertId = %d, %v, want 42", id, err)
+				if !readExtendedInsert(peer, insertSQL+` RETURNING "id"`, [][]byte{[]byte("1")}, nil) {
+					return
+				}
+				if !sendGeneratedResult(peer, "42", "INSERT 0 1") {
+					return
+				}
+				waitTerminate(peer)
+			})
+			physical, err := connectPeer(t, srv, "mode="+mode+" get_last_insert_id=yes")
+			if err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			defer func() { _ = physical.Close() }()
+			prepared, err := physical.PrepareContext(context.Background(), insertSQL)
+			if err != nil {
+				t.Fatalf("PrepareContext: %v", err)
+			}
+			execCtx, ok := prepared.(driver.StmtExecContext)
+			if !ok {
+				t.Fatalf("prepared statement does not implement StmtExecContext")
+			}
+			result, err := execCtx.ExecContext(context.Background(), []driver.NamedValue{{Ordinal: 1, Value: int64(1)}})
+			if err != nil {
+				t.Fatalf("ExecContext: %v", err)
+			}
+			if id, err := result.LastInsertId(); err != nil || id != 42 {
+				t.Errorf("LastInsertId = %d, %v, want 42", id, err)
+			}
+		})
 	}
 }
 
 // TestGeneratedTinyintConversion pins the generated tinyint contract measured on
-// the live listeners: the MySQL form reads LAST_INSERT_ID() as a UINT8 text
-// value (exact decimal to int64), while a tinyint generated column value is
-// decoded through the mode tinyint codec, which applies the accepted signed
-// (Oracle/MySQL) or unsigned (SQLServer) 8-bit range.
+// the live listeners: a tinyint generated column value is decoded through the
+// mode tinyint codec, which applies the accepted signed (Oracle/MySQL) or
+// unsigned (SQLServer) 8-bit range.
 func TestGeneratedTinyintConversion(t *testing.T) {
-	for _, text := range []string{"1", "127", "255", "9223372036854775807"} {
-		id, err := parseExactLastInsertID(text)
-		if err != nil {
-			t.Fatalf("parseExactLastInsertID(%q): %v", text, err)
-		}
-		if got := strconv.FormatInt(id, 10); got != text {
-			t.Errorf("parseExactLastInsertID(%q) = %q", text, got)
-		}
-	}
-	if _, err := parseExactLastInsertID("9223372036854775808"); !errors.Is(err, ErrLastInsertIDOverflow) {
-		t.Errorf("uint64 above MaxInt64 error = %v, want overflow", err)
-	}
 	for _, testCase := range []struct {
 		mode   CompatibilityMode
 		text   string

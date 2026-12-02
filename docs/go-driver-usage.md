@@ -258,7 +258,7 @@ scoped to the released PG-wire target: a `defer` row is an explicit non-promise,
 | `wire_protocol` | keep | `pg` is the supported transport; `mysql` fails clearly until M5 ships. There is no auto value. |
 | `sslmode`, certificate paths | keep | `require`, `verify-ca`, `verify-full`, `disable`; missing trust material is an error, never a plaintext fallback. |
 | `binary_parameters` | keep | Applies to server-prepared parameters and verified explicit `$n::pg_catalog.type` targets; raw bytes without a target stay text plus server inference. |
-| `get_last_insert_id` / `get_auto_increment_id` | replace | Restricted opt-in generated-ID capture; `LastInsertId` returns a typed unavailable/overflow error, never zero. |
+| `get_last_insert_id` / `get_auto_increment_id` | replace | Restricted opt-in generated-ID capture through one catalog-resolved `RETURNING` path in every compatibility mode; `LastInsertId` returns a typed unavailable/overflow error, never zero. |
 | Explicit `nextval`/`currval` sequence calls | replace | Caller SQL on one pinned `*sql.Conn`; the driver never guesses with `MAX()` or last-sequence state and offers no portable sequence helper. |
 | `client_encoding` | keep | UTF8/UTF-8 only in this release; other encodings fail before a connection is published. |
 | Connector with a notice handler or other programmatic fields | replace | `ParseConfig(dsn)` then `NewConnector(cfg)` for `sql.OpenDB`; the configuration is deep-copied at construction. |
@@ -292,7 +292,9 @@ scoped to the released PG-wire target: a `defer` row is an explicit non-promise,
 - Numeric, money, time, timetz, interval, UUID, JSON/XML and inet values keep their verified text
   form; there is no implicit JSON/XML or duration conversion.
 - Date, timestamp and timestamptz use `time.Time` only for valid years 1..9999; zero/BC/infinity and
-  out-of-range forms return a typed conversion error so callers can explicitly select text. A
+  out-of-range forms return a typed conversion error so callers can explicitly select text. The
+  range applies to the instant, not to the rendered wall clock, so a UTC+8 session printing the
+  last hours of 9999 with a year-10000 local date still decodes to the in-range instant. A
   non-PG `datetime` keeps its wall clock in both formats; `smalldatetime` binary stays opaque.
 - Domains resolve only through validated catalog links; ambiguous or unverified identities stay
   opaque.

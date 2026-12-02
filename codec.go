@@ -509,22 +509,73 @@ func parseTimestamp(value string) (time.Time, error) {
 }
 
 func parseTimestamptz(value string, location *time.Location) (time.Time, error) {
-	for _, layout := range timestamptzLayouts {
-		if parsed, err := time.ParseInLocation(layout, value, time.UTC); err == nil && validTemporalYear(parsed) {
-			return parsed, nil
-		}
+	if moment, ok := decodeTimestamptz(value, timestamptzLayouts, time.UTC); ok {
+		return moment, nil
 	}
 	// The measured MySQL-mode listener renders an instant as the session-zone
 	// wall clock without an offset; the startup-reported TimeZone recovers the
 	// instant instead of shifting it through an assumed zone.
 	if location != nil {
-		for _, layout := range timestampLayouts {
-			if parsed, err := time.ParseInLocation(layout, value, location); err == nil && validTemporalYear(parsed) {
-				return parsed, nil
-			}
+		if moment, ok := decodeTimestamptz(value, timestampLayouts, location); ok {
+			return moment, nil
 		}
 	}
 	return time.Time{}, textConversionError(pgTypeTimestamptz, []byte(value))
+}
+
+// decodeTimestamptz parses one ISO timestamptz text form. The instant, not the
+// rendered wall clock, is what the year range applies to: a session zone east
+// of UTC renders the last hours of 9999 with a year-10000 wall clock, and those
+// values are valid 9999 instants rather than out-of-range ones.
+func decodeTimestamptz(value string, layouts []string, location *time.Location) (time.Time, bool) {
+	for _, layout := range layouts {
+		parsed, err := time.ParseInLocation(layout, value, location)
+		if err == nil && timestamptzYearInRange(parsed) {
+			return parsed, true
+		}
+	}
+	year, rest, ok := wideTemporalYear(value)
+	if !ok {
+		return time.Time{}, false
+	}
+	for _, layout := range layouts {
+		// Go's layout language parses exactly four year digits, so the text is
+		// probed with a four-digit year and rebuilt with the real one.
+		parsed, err := time.ParseInLocation(layout, "0000"+rest, location)
+		if err != nil {
+			continue
+		}
+		widened := time.Date(year, parsed.Month(), parsed.Day(), parsed.Hour(), parsed.Minute(),
+			parsed.Second(), parsed.Nanosecond(), parsed.Location())
+		if timestamptzYearInRange(widened) {
+			return widened, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// timestamptzYearInRange accepts a value whose rendered wall clock or whose
+// instant stays inside the supported year range.
+func timestamptzYearInRange(moment time.Time) bool {
+	return validTemporalYear(moment) || validTemporalYear(moment.UTC())
+}
+
+// wideTemporalYear splits an ISO date whose year has more than four digits.
+// PostgreSQL renders a year above 9999 with every digit, so the year is removed
+// and the remaining month, day, time and offset are parsed separately.
+func wideTemporalYear(value string) (int, string, bool) {
+	digits := 0
+	for digits < len(value) && value[digits] >= '0' && value[digits] <= '9' {
+		digits++
+	}
+	if digits <= 4 || digits >= len(value) || value[digits] != '-' {
+		return 0, "", false
+	}
+	year, err := strconv.Atoi(value[:digits])
+	if err != nil {
+		return 0, "", false
+	}
+	return year, value[digits:], true
 }
 
 // textConversionError keeps diagnostics bounded and identifies the failure as

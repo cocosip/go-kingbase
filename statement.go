@@ -64,7 +64,7 @@ func (c *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, e
 	query = c.rewriteRoutine(plan.query)
 	var generatedQuery string
 	var autoIDErr error
-	if c.cfg != nil && c.cfg.GetLastInsertID && c.mode == ModePG {
+	if c.cfg != nil && c.cfg.GetLastInsertID {
 		rewritten, column, err := c.planGeneratedInsert(ctx, query)
 		switch {
 		case err != nil:
@@ -262,9 +262,6 @@ func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (drive
 	commandResult, err := s.conn.classifyCommandResult(false)
 	if err != nil {
 		return nil, err
-	}
-	if res, ok := commandResult.(*result); ok {
-		s.conn.captureMySQLGeneratedID(ctx, s.query, res)
 	}
 	return commandResult, nil
 }

@@ -11,17 +11,28 @@ import (
 )
 
 // generatedColumnType names the verified integral types a generated identity
-// may use. Other generated columns cannot supply LastInsertId.
-func generatedColumnType(schema, name string) bool {
-	if schema != schemaPGCatalog {
-		return false
+// may use. Other generated columns cannot supply LastInsertId. A numeric
+// identity is integral by construction and its captured text must still parse
+// as an exact int64; a float, a high-bit unsigned value or any other type stays
+// unavailable or overflow instead of becoming a rounded ID.
+func generatedColumnType(mode CompatibilityMode, schema, name string) bool {
+	switch schema {
+	case schemaPGCatalog:
+		switch name {
+		case pgTypeInt2, pgTypeInt4, pgTypeInt8, pgTypeTinyint, pgTypeNumeric:
+			return true
+		}
+	case schemaSys:
+		spec, ok := modeTypeSpecFor(mode, schema, name)
+		if !ok {
+			return false
+		}
+		switch spec.codec {
+		case modeCodecTinyint, modeCodecUTinyint, modeCodecUint4, modeCodecUint8:
+			return true
+		}
 	}
-	switch name {
-	case pgTypeInt2, pgTypeInt4, pgTypeInt8:
-		return true
-	default:
-		return false
-	}
+	return false
 }
 
 // insertTarget is the parsed relation of a single-row INSERT and the byte
@@ -481,7 +492,11 @@ func (c *conn) resolveGeneratedColumn(ctx context.Context, target insertTarget) 
 		identity := catalogString(values[2])
 		generated := catalogString(values[3])
 		defaultExpr := catalogString(values[4])
-		if identity == "a" || identity == "d" || generated == "s" || isNextvalDefault(defaultExpr) {
+		// attidentity is 'a'/'d' in PostgreSQL and 'i' for a SERIAL column on the
+		// measured MySQL-mode listener, so any non-empty marker means the server
+		// generates the value. A generated column ('s') and a sequence default
+		// reach the same conclusion.
+		if identity != "" || generated == "s" || isNextvalDefault(defaultExpr) {
 			candidates = append(candidates, generatedColumn{name: name, oid: uint32(oid)})
 		}
 	}
@@ -501,7 +516,7 @@ func (c *conn) resolveGeneratedColumn(ctx context.Context, target insertTarget) 
 	var integral []generatedColumn
 	for _, candidate := range candidates {
 		schema, name, ok := c.codecName(candidate.oid)
-		if ok && generatedColumnType(schema, name) {
+		if ok && generatedColumnType(c.mode, schema, name) {
 			integral = append(integral, candidate)
 		}
 	}

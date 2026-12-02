@@ -17,7 +17,7 @@ import (
 func TestLiveMySQLGeneratedID(t *testing.T) {
 	db, conn, meta := liveDB(t)
 	if meta.Mode != kingbase.ModeMySQL {
-		t.Skip("MySQL LAST_INSERT_ID capture is scoped to MySQL mode")
+		t.Skip("MySQL auto-increment DDL is scoped to MySQL mode")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -48,8 +48,8 @@ func TestLiveMySQLGeneratedID(t *testing.T) {
 		t.Errorf("LastInsertId = %d, want 1", id)
 	}
 	// A tinyint auto-increment column exercises the generated tinyint
-	// conversion: the listener types LAST_INSERT_ID() as UINT8, so the value is
-	// converted from exact decimal text to int64.
+	// conversion: the appended RETURNING value is decoded through the mode
+	// tinyint codec and converted from exact decimal text to int64.
 	tinyName := fmt.Sprintf("live_tinyid_%d", time.Now().UnixNano())
 	tiny := kingbase.QuoteIdentifier(tinyName)
 	if _, err := conn.ExecContext(ctx, "CREATE TABLE "+tiny+" (id tinyint NOT NULL AUTO_INCREMENT PRIMARY KEY, v int)"); err != nil {
