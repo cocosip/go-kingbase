@@ -62,6 +62,14 @@ type Authentication struct {
 	Data       []byte
 }
 
+// A frame may not turn into an unbounded number of decoded elements: a peer can
+// otherwise amplify a small message into a large allocation before the driver
+// has authenticated it. Real servers stay far below these limits.
+const (
+	MaxErrorFields    = 64
+	MaxSASLMechanisms = 32
+)
+
 // CopyInResponse is a decoded CopyInResponse.
 type CopyInResponse struct {
 	Format        int8
@@ -230,6 +238,9 @@ func DecodeErrorFields(payload []byte) ([]ErrorField, error) {
 		if err != nil {
 			return nil, err
 		}
+		if len(fields) == MaxErrorFields {
+			return nil, fmt.Errorf("wire: error response has more than %d fields", MaxErrorFields)
+		}
 		fields = append(fields, ErrorField{Code: code, Value: value})
 	}
 }
@@ -257,6 +268,9 @@ func DecodeAuthentication(payload []byte) (Authentication, error) {
 			}
 			if mechanism == "" {
 				break
+			}
+			if len(auth.Mechanisms) == MaxSASLMechanisms {
+				return Authentication{}, fmt.Errorf("wire: SASL offers more than %d mechanisms", MaxSASLMechanisms)
 			}
 			auth.Mechanisms = append(auth.Mechanisms, mechanism)
 		}
@@ -384,6 +398,9 @@ func DecodeCopyInResponse(payload []byte) (CopyInResponse, error) {
 	format, err := d.int8()
 	if err != nil {
 		return CopyInResponse{}, err
+	}
+	if format != 0 && format != 1 {
+		return CopyInResponse{}, fmt.Errorf("wire: unknown copy format %d", format)
 	}
 	count, err := d.int16()
 	if err != nil {
@@ -801,7 +818,9 @@ func (d *decoder) cstring() (string, error) {
 }
 
 func (d *decoder) bytes(n int) ([]byte, error) {
-	if n < 0 || d.off+n > len(d.data) {
+	// Comparing the remainder with n keeps a huge n from overflowing the sum on
+	// a 32-bit build, where the check would pass and the slice would panic.
+	if n < 0 || n > len(d.data)-d.off {
 		return nil, fmt.Errorf(errTruncated, "bytes")
 	}
 	b := d.data[d.off : d.off+n]

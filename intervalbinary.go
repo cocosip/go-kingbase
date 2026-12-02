@@ -25,14 +25,15 @@ func intervalBinaryValue(data []byte) (string, bool) {
 	years := months / 12
 	remainingMonths := months % 12
 	out := make([]byte, 0, 40)
-	out = appendIntervalUnit(out, years, "year", "years")
-	out = appendIntervalUnit(out, remainingMonths, "mon", "mons")
-	out = appendIntervalUnit(out, days, "day", "days")
+	negative := false
+	out, negative = appendIntervalUnit(out, int64(years), "year", "years", negative)
+	out, negative = appendIntervalUnit(out, int64(remainingMonths), "mon", "mons", negative)
+	out, negative = appendIntervalUnit(out, int64(days), "day", "days", negative)
 	if micros != 0 {
 		if len(out) != 0 {
 			out = append(out, ' ')
 		}
-		out = appendIntervalTime(out, micros)
+		out = appendIntervalTime(out, micros, negative)
 	} else if len(out) == 0 {
 		return "00:00:00", true
 	}
@@ -47,25 +48,38 @@ func intervalValue(data []byte) (driver.Value, bool) {
 	return value, true
 }
 
-func appendIntervalUnit(out []byte, value int32, singular, plural string) []byte {
+// appendIntervalUnit writes one date component in the server's canonical
+// spelling: the singular form only for exactly 1, and a '+' in front of a
+// positive component whose immediate predecessor was negative. It reports
+// whether this component is negative, which is what the next one looks at.
+func appendIntervalUnit(out []byte, value int64, singular, plural string, previousNegative bool) ([]byte, bool) {
 	if value == 0 {
-		return out
+		return out, previousNegative
 	}
 	if len(out) != 0 {
 		out = append(out, ' ')
 	}
-	out = strconv.AppendInt(out, int64(value), 10)
-	out = append(out, ' ')
-	if value == 1 || value == -1 {
-		return append(out, singular...)
+	if value > 0 && previousNegative {
+		out = append(out, '+')
 	}
-	return append(out, plural...)
+	out = strconv.AppendInt(out, value, 10)
+	out = append(out, ' ')
+	if value == 1 {
+		out = append(out, singular...)
+	} else {
+		out = append(out, plural...)
+	}
+	return out, value < 0
 }
 
-func appendIntervalTime(out []byte, micros int64) []byte {
+// appendIntervalTime writes the time component; a positive time whose immediate
+// predecessor was negative carries an explicit '+'.
+func appendIntervalTime(out []byte, micros int64, previousNegative bool) []byte {
 	if micros < 0 {
 		out = append(out, '-')
 		micros = -micros
+	} else if previousNegative {
+		out = append(out, '+')
 	}
 	hours := micros / microsPerHour
 	minutes := (micros % microsPerHour) / microsPerMinute

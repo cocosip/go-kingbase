@@ -124,7 +124,7 @@ func serverMode(value string) (CompatibilityMode, error) {
 // defaults to PG and never infers a mode from type names.
 func (c *conn) resolveMode(ctx context.Context) error {
 	declared := c.cfg.CompatibilityMode
-	if report, ok := c.params["database_mode"]; ok && strings.TrimSpace(report) != "" {
+	if report, ok := c.parameter("database_mode"); ok && strings.TrimSpace(report) != "" {
 		actual, err := serverMode(report)
 		if err != nil {
 			return fmt.Errorf("kingbase: startup report has %w", err)
@@ -223,7 +223,18 @@ func (c *conn) probeMode(ctx context.Context) (CompatibilityMode, ModeSource, st
 func sqlstate(err error) string {
 	var serverErr *Error
 	if errors.As(err, &serverErr) && serverErr.Code != "" {
-		return "SQLSTATE " + serverErr.Code
+		// The code comes from the server: keep it printable and short, so a
+		// hostile report cannot flood a diagnostic with control characters.
+		code := strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return '?'
+			}
+			return r
+		}, serverErr.Code)
+		if len(code) > maxDiagnosticValue {
+			code = code[:maxDiagnosticValue] + "..."
+		}
+		return "SQLSTATE " + code
 	}
 	return "unsupported"
 }

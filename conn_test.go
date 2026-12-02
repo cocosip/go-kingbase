@@ -800,3 +800,104 @@ func TestNonUTF8EncodingDiagnosticIsBounded(t *testing.T) {
 		t.Errorf("diagnostic = %q, want a recognizable prefix of the value", message)
 	}
 }
+
+// TestNewConnectorValidatesConfiguration proves the programmatic path applies the
+// checks the DSN path performs, so it cannot reach the wire with a value the
+// parser would have rejected.
+func TestNewConnectorValidatesConfiguration(t *testing.T) {
+	base := func() *Config {
+		return &Config{
+			Network:           networkTCP,
+			Host:              "127.0.0.1",
+			Port:              defaultPort,
+			User:              testUser,
+			Database:          "tenant",
+			ClientEncoding:    encodingUTF8,
+			KeepAlives:        true,
+			SSLMode:           SSLDisable,
+			CompatibilityMode: ModeAuto,
+			WireProtocol:      WirePG,
+		}
+	}
+	injected := base()
+	injected.Options = "x\x00" + "user=admin"
+	if _, err := NewConnector(injected); err == nil || !strings.Contains(err.Error(), "NUL") {
+		t.Errorf("NewConnector(Options with NUL) error = %v, want a NUL rejection", err)
+	}
+	outOfRange := base()
+	outOfRange.Port = 70000
+	if _, err := NewConnector(outOfRange); err == nil || !strings.Contains(err.Error(), "out of range") {
+		t.Errorf("NewConnector(port 70000) error = %v, want a range rejection", err)
+	}
+	material := base()
+	material.SSLRootCert = "/tmp/ca.pem"
+	if _, err := NewConnector(material); err == nil || !strings.Contains(err.Error(), "TLS material") {
+		t.Errorf("NewConnector(TLS material with disable) error = %v, want a TLS rejection", err)
+	}
+	normalized := base()
+	normalized.Network = ""
+	normalized.Database = ""
+	connector, err := NewConnector(normalized)
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	snapshot := connector.snapshot()
+	if snapshot.Network != networkTCP {
+		t.Errorf("network = %q, want tcp", snapshot.Network)
+	}
+	if snapshot.Database != "alice" {
+		t.Errorf("database = %q, want the user name", snapshot.Database)
+	}
+}
+
+// TestSessionParametersAreBounded keeps a server from growing the session map one
+// frame at a time.
+func TestSessionParametersAreBounded(t *testing.T) {
+	c := &conn{params: make(map[string]string, maxSessionParameters)}
+	for i := 0; i < maxSessionParameters; i++ {
+		if err := c.setParameter("p"+strconv.Itoa(i), "v"); err != nil {
+			t.Fatalf("setParameter(%d): %v", i, err)
+		}
+	}
+	if err := c.setParameter("overflow", "v"); err == nil {
+		t.Fatal("setParameter accepted a parameter past the cap")
+	}
+	if err := c.setParameter("p0", "w"); err != nil {
+		t.Errorf("setParameter replacing an existing value: %v", err)
+	}
+	if err := c.setParameter("big", strings.Repeat("x", maxSessionParameterBytes+1)); err == nil {
+		t.Error("setParameter accepted a value past the size cap")
+	}
+}
+
+// TestReadSASLDataSkipsNotices proves a run of notices between authentication
+// exchanges is consumed iteratively and the real message is still examined.
+func TestReadSASLDataSkipsNotices(t *testing.T) {
+	client, server := net.Pipe()
+	defer func() { _ = client.Close() }()
+	defer func() { _ = server.Close() }()
+	physical := &conn{
+		cfg:     &Config{},
+		netConn: client,
+		reader:  wire.NewReader(client, 0),
+		writer:  wire.NewWriter(client),
+		params:  make(map[string]string),
+	}
+	go func() {
+		writer := wire.NewWriter(server)
+		for i := 0; i < 16; i++ {
+			notice := wire.EncodeNoticeResponse(wire.ErrorField{Code: wire.ErrorSeverity, Value: "NOTICE"})
+			if err := writer.WriteMessage(wire.MsgNoticeResponse, notice); err != nil {
+				return
+			}
+		}
+		_ = writer.WriteMessage(wire.MsgAuthentication, wire.EncodeAuthenticationSASLFinal([]byte("v=xyz")))
+	}()
+	_, err := physical.readSASLData(wire.AuthSASLContinue)
+	if err == nil {
+		t.Fatal("readSASLData accepted a mismatched authentication code")
+	}
+	if !strings.Contains(err.Error(), "unexpected authentication request") {
+		t.Errorf("readSASLData error = %v, want the code mismatch after the notices", err)
+	}
+}

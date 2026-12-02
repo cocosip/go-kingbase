@@ -6,9 +6,14 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/cocosip/go-kingbase/internal/wire"
 )
+
+// stmtCloseTimeout bounds the Close round trip: the statement is dropped with the
+// connection anyway, so a wedged peer must not hold the caller forever.
+const stmtCloseTimeout = 5 * time.Second
 
 var (
 	_ driver.Stmt             = (*stmt)(nil)
@@ -181,7 +186,9 @@ func (s *stmt) Close() error {
 	if c.netConn == nil {
 		return nil
 	}
-	if err := c.beginCommand(context.Background()); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), stmtCloseTimeout)
+	defer cancel()
+	if err := c.beginCommand(ctx); err != nil {
 		return nil
 	}
 	c.commandSent = true
@@ -193,7 +200,13 @@ func (s *stmt) Close() error {
 		c.retire()
 		return c.classifyCommandError(err)
 	}
-	return c.classifyCommandError(c.drainToReady())
+	if err := c.drainToReady(); err != nil {
+		// Close did not reach ReadyForQuery, so the wire state is unknown and
+		// the connection cannot be reused.
+		c.retire()
+		return c.classifyCommandError(err)
+	}
+	return nil
 }
 
 // Exec runs the prepared statement with positional arguments.

@@ -489,3 +489,39 @@ func TestConfigKeepAlives(t *testing.T) {
 		}
 	}
 }
+
+// TestBracketedIPv6HostIsUnbracketed proves a bracketed literal is accepted in
+// the key=value form without producing a doubled dial address.
+func TestBracketedIPv6HostIsUnbracketed(t *testing.T) {
+	cfg, err := ParseConfig("host=[::1] user=alice")
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	if cfg.Host != "::1" {
+		t.Errorf("Host = %q, want ::1", cfg.Host)
+	}
+	if got := cfg.endpoints()[0].address; got != "[::1]:54321" {
+		t.Errorf("dial address = %q, want [::1]:54321", got)
+	}
+}
+
+// TestBareQueryParameterIsRejected proves a key without a value is a parse error
+// instead of an explicit empty value.
+func TestBareQueryParameterIsRejected(t *testing.T) {
+	if _, err := ParseConfig("kingbase://alice@localhost/tenant?password"); err == nil {
+		t.Fatal("ParseConfig accepted a bare query parameter")
+	}
+}
+
+// TestUnknownNetworkIsRejected proves a network the driver does not implement is
+// refused instead of dialled.
+func TestUnknownNetworkIsRejected(t *testing.T) {
+	cfg, err := ParseConfig("host=localhost user=alice")
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	cfg.Network = "udp"
+	if err := cfg.validate(nil); err == nil {
+		t.Fatal("validate accepted network udp")
+	}
+}

@@ -27,7 +27,11 @@ func TestByteaHexParameterSpelling(t *testing.T) {
 		if len(encoded) != 2+2*len(payload) || encoded[0] != '\\' || encoded[1] != 'x' {
 			t.Fatalf("appendHexLiteral(%d bytes) = %q, want a \\x prefix and hex digits", len(payload), encoded)
 		}
-		if got := decodeBytea(encoded); !bytes.Equal(got, payload) {
+		got, err := decodeBytea(encoded)
+		if err != nil {
+			t.Fatalf("decodeBytea(appendHexLiteral(%d bytes)): %v", len(payload), err)
+		}
+		if !bytes.Equal(got, payload) {
 			t.Errorf("decodeBytea(appendHexLiteral(%d bytes)) = %d bytes, want the payload", len(payload), len(got))
 		}
 	}
@@ -47,8 +51,36 @@ func TestDecodeByteaEscapeFormat(t *testing.T) {
 		{`\x4100`, []byte{0x41, 0x00}},
 	}
 	for _, testCase := range cases {
-		if got := decodeBytea([]byte(testCase.text)); !bytes.Equal(got, testCase.want) {
+		got, err := decodeBytea([]byte(testCase.text))
+		if err != nil {
+			t.Errorf("decodeBytea(%q): %v", testCase.text, err)
+			continue
+		}
+		if !bytes.Equal(got, testCase.want) {
 			t.Errorf("decodeBytea(%q) = %x, want %x", testCase.text, got, testCase.want)
+		}
+	}
+}
+
+// TestDecodeByteaRejectsMalformedHex pins that a \x prefix with non-hex digits is
+// a conversion error rather than an echo of the escaped text.
+func TestDecodeByteaRejectsMalformedHex(t *testing.T) {
+	for _, text := range []string{`\x4`, `\xZZ`, `\x41 42`} {
+		if got, err := decodeBytea([]byte(text)); err == nil {
+			t.Errorf("decodeBytea(%q) = %x, want a conversion error", text, got)
+		}
+	}
+}
+
+// TestDecodeByteaEmptyIsNotNil keeps an empty payload distinct from NULL.
+func TestDecodeByteaEmptyIsNotNil(t *testing.T) {
+	for _, text := range []string{"", `\x`} {
+		got, err := decodeBytea([]byte(text))
+		if err != nil {
+			t.Fatalf("decodeBytea(%q): %v", text, err)
+		}
+		if got == nil {
+			t.Errorf("decodeBytea(%q) = nil, want an empty non-nil slice", text)
 		}
 	}
 }
@@ -200,7 +232,7 @@ func TestPreparedStatementBinaryResultsDisabled(t *testing.T) {
 		t.Fatalf("QueryContext: %v", err)
 	}
 	dest := make([]driver.Value, 2)
-	if err := rows.Next(dest); err != nil || dest[0] != int64(7) || dest[1] != "alice" {
+	if err := rows.Next(dest); err != nil || dest[0] != int64(7) || dest[1] != testUser {
 		t.Fatalf("row = %v, err %v", dest, err)
 	}
 	if err := rows.Close(); err != nil {
@@ -439,5 +471,59 @@ func TestXMLBinaryIsText(t *testing.T) {
 	}
 	if got := scanType(ModePG, schemaPGCatalog, pgTypeXML, 1); got != reflect.TypeOf("") {
 		t.Errorf("xml binary scan type = %v, want string", got)
+	}
+}
+
+// TestFloat4TextMatchesBinary proves the text and binary paths report the same
+// value for a float4 column instead of a value with float64 precision.
+func TestFloat4TextMatchesBinary(t *testing.T) {
+	text, ok, err := textValue(ModePG, schemaPGCatalog, pgTypeFloat4, []byte("0.1"), nil)
+	if !ok || err != nil {
+		t.Fatalf("textValue(float4 0.1) = %v, %v", text, err)
+	}
+	encoded := binary.BigEndian.AppendUint32(nil, math.Float32bits(0.1))
+	decoded, ok := binaryValue(ModePG, schemaPGCatalog, pgTypeFloat4, encoded)
+	if !ok {
+		t.Fatal("binaryValue(float4) returned no value")
+	}
+	if text != decoded {
+		t.Errorf("float4 0.1 = %v as text, %v as binary; want one value", text, decoded)
+	}
+}
+
+// TestDateTargetTextMatchesBinary proves a time.Time bound to a verified date
+// target is sent as the same calendar day the binary layout encodes.
+func TestDateTargetTextMatchesBinary(t *testing.T) {
+	const oidDate = 1082
+	connection := &conn{mode: ModePG, catalog: &typeCatalog{byOID: map[uint32]typeInfo{
+		oidDate: {schema: schemaPGCatalog, name: pgTypeDate, kind: 'b', length: 4},
+	}}}
+	moment := time.Date(2024, 1, 2, 0, 30, 0, 0, time.FixedZone("CST", 8*3600))
+	encoded, format, err := connection.encodeTextParameter(0, moment, []uint32{oidDate})
+	if err != nil {
+		t.Fatalf("encodeTextParameter: %v", err)
+	}
+	if format != 0 {
+		t.Errorf("parameter format = %d, want text", format)
+	}
+	if got := string(encoded); got != "2024-01-02" {
+		t.Errorf("date parameter = %q, want the calendar date", got)
+	}
+	binaryData, ok, err := connection.binaryParameter(oidDate, moment)
+	if err != nil || !ok {
+		t.Fatalf("binaryParameter(date) = %v, %v", ok, err)
+	}
+	days := int32(binary.BigEndian.Uint32(binaryData))
+	wallClock := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, int(days))
+	if got := wallClock.Format("2006-01-02"); got != string(encoded) {
+		t.Errorf("binary layout day = %s, text spelling = %s", got, encoded)
+	}
+	// Without a verified target the timestamp spelling stays.
+	untargeted, _, err := connection.encodeTextParameter(0, moment, nil)
+	if err != nil {
+		t.Fatalf("encodeTextParameter(no target): %v", err)
+	}
+	if !strings.Contains(string(untargeted), "00:30:00") {
+		t.Errorf("untargeted parameter = %q, want a timestamp", untargeted)
 	}
 }

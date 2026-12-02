@@ -67,6 +67,12 @@ func NewConnector(cfg *Config) (*Connector, error) {
 	if cfg == nil {
 		return nil, errors.New("kingbase: NewConnector requires a configuration")
 	}
+	// A programmatic configuration gets the same normalization and validation
+	// the DSN path applies, so it cannot reach the wire with a value the parser
+	// would have rejected or with an injected startup parameter.
+	if err := cfg.prepare(); err != nil {
+		return nil, err
+	}
 	return newConnector(cfg), nil
 }
 

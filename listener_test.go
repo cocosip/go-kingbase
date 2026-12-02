@@ -376,3 +376,53 @@ func TestListenerDeliversNoticesToHandler(t *testing.T) {
 		t.Errorf("notices = %+v, want the listening notice", notices)
 	}
 }
+
+// TestListenerReportsNotificationDuringSetup proves a notification consumed while
+// the subscription was still being established is reported as a gap instead of
+// being lost.
+func TestListenerReportsNotificationDuringSetup(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		// The notification arrives before the LISTEN command completes.
+		if err := peer.WriteMessage(wire.MsgNotificationResponse, wire.EncodeNotificationResponse(7, "chan", "early")); err != nil {
+			peer.Errorf("NotificationResponse: %v", err)
+			return
+		}
+		if err := peer.CommandComplete("LISTEN"); err != nil {
+			peer.Errorf("CommandComplete: %v", err)
+			return
+		}
+		if err := peer.ReadyForQuery(wire.StatusIdle); err != nil {
+			peer.Errorf("ReadyForQuery: %v", err)
+			return
+		}
+		for {
+			typ, _, err := peer.ReadMessage()
+			if err != nil || typ == wire.MsgTerminate {
+				return
+			}
+		}
+	})
+	listener, err := NewListener(context.Background(), peerConfig(t, srv, ""), "chan")
+	if err != nil {
+		t.Fatalf("NewListener: %v", err)
+	}
+	defer func() { _ = listener.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	notification, err := listener.Next(ctx)
+	if err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+	if notification != (Notification{}) {
+		t.Errorf("first Next = %+v, want the gap marker", notification)
+	}
+	if _, err := listener.Next(ctx); !errors.Is(err, ErrNotificationGap) {
+		t.Fatalf("second Next error = %v, want ErrNotificationGap", err)
+	}
+}

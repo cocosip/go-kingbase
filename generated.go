@@ -48,7 +48,12 @@ func (t insertTarget) regclassPart(name string, quoted bool) string {
 	if quoted {
 		return quoteIdentifier(name)
 	}
-	// PostgreSQL folds only ASCII letters for UTF-8 unquoted identifiers.
+	return foldIdentifier(name)
+}
+
+// foldIdentifier applies PostgreSQL's folding for an unquoted identifier: only
+// ASCII letters are lowered, because the server folds only those.
+func foldIdentifier(name string) string {
 	folded := []byte(name)
 	for i, char := range folded {
 		if char >= 'A' && char <= 'Z' {

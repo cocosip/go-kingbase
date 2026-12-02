@@ -45,8 +45,9 @@ type ServerMetadata struct {
 	ModeVerified bool
 	// WireProtocol is the configured transport.
 	WireProtocol WireProtocol
-	// Profile is the verified mode-profile name in force, empty when the mode
-	// has no verified profile.
+	// Profile is the name of the mode profile in force, empty when the mode has
+	// none. It names the profile that governs rewriting and codec selection; it
+	// does not report verification, which is ModeVerified.
 	Profile string
 	// IdentityStatus reports whether the raw identity probe succeeded.
 	IdentityStatus IdentityStatus
@@ -131,6 +132,8 @@ func (c *conn) serverMetadata() ServerMetadata {
 	if ok {
 		profileName = profile.name
 	}
+	serverVersion, _ := c.parameter("server_version")
+	serverVersionNum, _ := c.parameter("server_version_num")
 	return ServerMetadata{
 		ConfiguredMode:   c.cfg.CompatibilityMode,
 		Mode:             c.mode,
@@ -140,8 +143,8 @@ func (c *conn) serverMetadata() ServerMetadata {
 		Profile:          profileName,
 		IdentityStatus:   c.identityStatus,
 		IdentityCause:    c.identityCause,
-		ServerVersion:    c.params["server_version"],
-		ServerVersionNum: c.params["server_version_num"],
+		ServerVersion:    serverVersion,
+		ServerVersionNum: serverVersionNum,
 		Release:          c.release,
 		ReleaseTruncated: c.releaseTruncated,
 		CatalogStatus:    c.catalogStatus,

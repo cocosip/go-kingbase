@@ -1,6 +1,7 @@
 package kingbase
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -81,5 +82,32 @@ func TestEnvironmentEmptyHostUsesDefault(t *testing.T) {
 	cfg := mustParse(t, "user=alice")
 	if cfg.Host != "localhost" {
 		t.Errorf("Host = %q, want the local default", cfg.Host)
+	}
+}
+
+// TestEnvironmentTLSModeIsExplicitOnUnixSocket proves a value supplied by the
+// environment counts as explicit, so the unix-socket downgrade check sees it
+// instead of silently selecting plaintext.
+func TestEnvironmentTLSModeIsExplicitOnUnixSocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix sockets are rejected before the TLS branch on windows")
+	}
+	t.Setenv("KINGBASE_SSLMODE", "require")
+	_, err := ParseConfig("host=/var/run/kingbase user=alice")
+	if err == nil || !strings.Contains(err.Error(), "unix socket") {
+		t.Fatalf("ParseConfig = %v, want the unix-socket sslmode rejection", err)
+	}
+}
+
+// TestEnvironmentTLSMaterialIsExplicitOnUnixSocket proves the same rule covers
+// configured TLS material.
+func TestEnvironmentTLSMaterialIsExplicitOnUnixSocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix sockets are rejected before the TLS branch on windows")
+	}
+	t.Setenv("KINGBASE_SSLROOTCERT", "/etc/kingbase/ca.pem")
+	_, err := ParseConfig("host=/var/run/kingbase user=alice")
+	if err == nil || !strings.Contains(err.Error(), "TLS material") {
+		t.Fatalf("ParseConfig = %v, want the TLS material rejection", err)
 	}
 }

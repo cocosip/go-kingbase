@@ -26,6 +26,14 @@ var (
 // extended protocol; a statement without arguments uses the simple query
 // protocol.
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	// Only a send makes the outcome uncertain, so a failure before that point
+	// must not inherit the previous command's classification.
+	c.commandSent = false
+	for _, argument := range args {
+		if _, isOut := argument.Value.(outArgument); isOut {
+			return nil, errOutThroughQuery
+		}
+	}
 	if isCopyStatement(query) {
 		if !isCopyOutStatement(query) {
 			return nil, errCopyThroughExec
@@ -65,6 +73,7 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 
 // ExecContext runs a statement and returns its completion result.
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.commandSent = false
 	if isCopyStatement(query) {
 		if isCopyOutStatement(query) {
 			return nil, errCopyOutThroughExec
@@ -310,15 +319,15 @@ func (c *conn) handleAsync(typ wire.MsgType, payload []byte) (bool, error) {
 				return true, err
 			}
 		}
-		c.params[name] = value
-		if name == sessionTimeZoneParameter || name == "TIME_ZONE" {
-			c.sessionZoneName = ""
-			c.sessionZone = nil
-			c.sessionZoneErr = false
+		if err := c.setParameter(name, value); err != nil {
+			return true, err
 		}
 		return true, nil
 	case wire.MsgNotificationResponse:
-		// LISTEN/NOTIFY delivery is a separate task; it cannot reenter here.
+		// A listener session owns notification delivery after setup; one that
+		// arrives while another command runs cannot be queued, so the drop is
+		// recorded instead of hidden.
+		c.noticeDropped.Store(true)
 		return true, nil
 	default:
 		return false, nil
@@ -329,8 +338,13 @@ func (c *conn) setTxStatus(payload []byte) error {
 	if len(payload) != 1 {
 		return fmt.Errorf("kingbase: malformed ReadyForQuery")
 	}
-	c.txStatus = payload[0]
-	return nil
+	switch payload[0] {
+	case wire.StatusIdle, wire.StatusInTransaction, wire.StatusFailedTransaction:
+		c.txStatus = payload[0]
+		return nil
+	default:
+		return fmt.Errorf("kingbase: malformed ReadyForQuery status %q", payload[0])
+	}
 }
 
 func (c *conn) querySimple(ctx context.Context, query string) (driver.Rows, error) {
@@ -349,24 +363,32 @@ func (c *conn) querySimple(ctx context.Context, query string) (driver.Rows, erro
 	return newRows(c, columns, terminal), nil
 }
 
-// currentRows returns the result set database/sql has not closed yet, if any.
-func (c *conn) currentRows() *rows {
+// resultOwner is a result stream that owns the wire until it is closed: an
+// ordinary result set or a COPY TO STDOUT chunk stream.
+type resultOwner interface {
+	Close() error
+}
+
+// currentRows returns the result stream database/sql has not closed yet, if any.
+func (c *conn) currentRows() resultOwner {
 	c.rowsMu.Lock()
 	defer c.rowsMu.Unlock()
 	return c.activeRows
 }
 
-// setActiveRows records the result set that owns the wire until it is drained.
-func (c *conn) setActiveRows(r *rows) {
+// setActiveRows records the result stream that owns the wire until it is
+// drained. A COPY TO STDOUT stream registers here too, so a command issued while
+// it is still open finishes it instead of reading its payload as the response.
+func (c *conn) setActiveRows(owner resultOwner) {
 	c.rowsMu.Lock()
-	c.activeRows = r
+	c.activeRows = owner
 	c.rowsMu.Unlock()
 }
 
-// clearActiveRows forgets a result set that no longer owns the wire.
-func (c *conn) clearActiveRows(r *rows) {
+// clearActiveRows forgets a result stream that no longer owns the wire.
+func (c *conn) clearActiveRows(owner resultOwner) {
 	c.rowsMu.Lock()
-	if c.activeRows == r {
+	if c.activeRows == owner {
 		c.activeRows = nil
 	}
 	c.rowsMu.Unlock()
@@ -409,9 +431,16 @@ func (c *conn) awaitFirstResult() ([]wire.ColumnDescription, bool, error) {
 			}
 			return columns, false, nil
 		case wire.MsgCommandComplete, wire.MsgEmptyQueryResponse:
-			if err := c.drainToReady(); err != nil {
+			// A statement without result columns completed. A later statement in
+			// the same simple query may still carry a result set, so keep reading
+			// instead of reporting an empty result and discarding its rows.
+			continue
+		case wire.MsgReadyForQuery:
+			if err := c.setTxStatus(payload); err != nil {
+				c.retire()
 				return nil, false, err
 			}
+			c.endCommand()
 			return nil, true, nil
 		case wire.MsgErrorResponse:
 			serverErr := serverError(payload)

@@ -709,7 +709,10 @@ func scanArrayElement(destination reflect.Value, item arrayElement) error {
 		if destination.Type().Elem().Kind() != reflect.Uint8 {
 			return fmt.Errorf("unsupported array element type %s", destination.Type())
 		}
-		decoded := decodeBytea([]byte(item.text))
+		decoded, err := decodeBytea([]byte(item.text))
+		if err != nil {
+			return err
+		}
 		if decoded == nil {
 			// Keep empty bytea distinct from a NULL element.
 			decoded = []byte{}

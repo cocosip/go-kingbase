@@ -281,3 +281,15 @@ func TestTLSMaterialRequiresTLS(t *testing.T) {
 		t.Errorf("error = %v, want TLS material rejection", err)
 	}
 }
+
+// TestVerifyCARequiresRootCertificate proves verify-ca does not silently verify
+// against a different trust anchor than the caller configured.
+func TestVerifyCARequiresRootCertificate(t *testing.T) {
+	cfg, err := ParseConfig("host=db.example.com user=alice sslmode=verify-ca")
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	if _, err := tlsConfig(cfg); err == nil || !strings.Contains(err.Error(), "sslrootcert") {
+		t.Fatalf("tlsConfig error = %v, want a missing sslrootcert rejection", err)
+	}
+}

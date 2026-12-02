@@ -59,7 +59,7 @@ no TLS fails until you pass `sslmode=disable`. The driver never falls back from 
 | `dbname` | database name | — | |
 | `compatibility_mode` | `auto`, `pg`, `oracle`, `mysql`, `sqlserver` | `auto` | aliases: `compatible_mode`, `mode`, `database_mode`; never changes the server mode |
 | `wire_protocol` | `pg`, `mysql` | `pg` | `mysql` is rejected until a native MySQL backend ships |
-| `sslmode` | `disable`, `require`, `verify-ca`, `verify-full` | `require` | no downgrade, ever |
+| `sslmode` | `disable`, `require`, `verify-ca`, `verify-full` | `require` | no downgrade, ever; `verify-ca` needs `sslrootcert`, `verify-full` also checks the host name |
 | `sslrootcert` | path | — | existing root certificate; missing file is an error |
 | `sslcert`, `sslkey` | path | — | client certificate and key |
 | `connect_timeout` | seconds | none | bounds the whole initialization, not just the dial |
@@ -68,7 +68,7 @@ no TLS fails until you pass `sslmode=disable`. The driver never falls back from 
 | `client_encoding` | `utf8` | `utf8` | only UTF8 is implemented, and it is verified against the server at connect |
 | `options` | startup options | — | passed as a startup parameter |
 | `search_path` | schema list | — | passed as a startup parameter |
-| `keepalives`, `keepalives_idle`, `keepalives_interval`, `keepalives_count` | boolean, durations | `keepalives=true` | TCP keepalive tuning |
+| `keepalives`, `keepalives_idle` | boolean, duration | `keepalives=true` | TCP keepalive tuning; `keepalives_interval`/`keepalives_count` are rejected (F-105) |
 | `target_session_attrs` | `any`, `read-write`, `read-only` | `any` | opt-in multi-host target selection |
 | `binary_parameters` | boolean | `false` | send parameters in binary form where the target type is known |
 | `disable_prepared_binary_result` | boolean | `false` | keep prepared results in text form |
@@ -115,6 +115,12 @@ reported mode; a conflict fails the connection instead of silently rewriting sta
 - `ConnectionMetadata` reports the configured mode, the effective mode, how it was established and
   whether it was verified.
 
+## Batches
+
+One `Query` string may carry several statements. The rows belong to the last statement that returns
+a result set: a leading `SET`, `BEGIN` or DDL statement completes without columns and does not end
+the result. `Exec` reports the final command tag.
+
 ## Values, types and arrays
 
 The type catalog is read from the server at connect; there is no built-in OID table and no
@@ -133,7 +139,9 @@ this driver verifies. Without a declared target the bytes stay text while they a
 without a NUL byte or a backslash (a bytea target would read its text input as the escape format)
 and switch to the binary parameter format otherwise, so an arbitrary payload reaches a binary
 column without a cast and without `binary_parameters`. A `[]byte` written to a verified text column
-keeps its raw text spelling; COPY text values always keep the literal spelling.
+keeps its raw text spelling. A row-framed COPY import rejects a `[]byte` value instead: the text
+framing cannot tell a literal from a bytea escape, so `CopyInRaw` is the form for bytes the caller has
+already encoded.
 
 `sql.ColumnType.Length` reports a character count: a declared length for `varchar`/`char`, and
 `(0,false)` for fixed-width and unbounded types (never the catalog byte width). Reporting unknown
@@ -173,7 +181,15 @@ qualified catalog reports: a domain borrows its base type, the mode scalar famil
 `timestamp`, plain-wall-clock `datetime`, uuid/json/jsonb and the PG builtins), and a column with no
 encoder (`numeric`, `interval`, `rowversion`, arrays, unknown schemas) fails at prepare. `Query`/`Exec`
 reject the row-framed COPY forms before sending anything, because only the helper owns the import
-stream. Export runs through `Query`:
+stream.
+
+An explicit `FORMAT` turns an import into a payload stream: `CopyInRaw`, `CopyInRawBinary` and a
+hand-written `COPY ... FROM STDIN WITH (FORMAT 'csv')` forward each `Exec` argument unchanged, so the
+caller owns the framing. The option is recognised as `FORMAT csv`, `FORMAT 'csv'`, `FORMAT "csv"` and
+the legacy `WITH CSV`/`WITH BINARY` spellings; an unknown format name is rejected before the statement
+is sent.
+
+Export runs through `Query`:
 
 ```go
 rows, err := db.QueryContext(ctx, `COPY (SELECT id, name FROM orders) TO STDOUT`)

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,214 @@ import (
 	"github.com/cocosip/go-kingbase/internal/testpeer"
 	"github.com/cocosip/go-kingbase/internal/wire"
 )
+
+// TestCopyOutRowsOwnTheWire proves an abandoned COPY TO STDOUT stream is drained
+// before the next command, instead of its payload being read as that response.
+func TestCopyOutRowsOwnTheWire(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		if err := peer.WriteMessage(wire.MsgCopyOutResponse, wire.EncodeCopyInResponse(0, []int16{0})); err != nil {
+			peer.Errorf("CopyOutResponse: %v", err)
+			return
+		}
+		if err := peer.WriteMessage(wire.MsgCopyData, wire.EncodeCopyData([]byte("payload"))); err != nil {
+			peer.Errorf("CopyData: %v", err)
+			return
+		}
+		if err := peer.WriteMessage(wire.MsgCopyDone, nil); err != nil {
+			peer.Errorf("CopyDone: %v", err)
+			return
+		}
+		if err := peer.CommandComplete("COPY 1"); err != nil {
+			peer.Errorf("CommandComplete: %v", err)
+			return
+		}
+		if err := peer.ReadyForQuery(wire.StatusIdle); err != nil {
+			peer.Errorf("ReadyForQuery: %v", err)
+			return
+		}
+		// The abandoned stream must be drained before this command arrives.
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		if err := peer.CommandComplete("INSERT 0 1"); err != nil {
+			peer.Errorf("CommandComplete(INSERT): %v", err)
+			return
+		}
+		if err := peer.ReadyForQuery(wire.StatusIdle); err != nil {
+			peer.Errorf("ReadyForQuery: %v", err)
+			return
+		}
+		waitTerminate(peer)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	rows, err := physical.QueryContext(context.Background(), "COPY t TO STDOUT", nil)
+	if err != nil {
+		t.Fatalf("QueryContext(COPY TO STDOUT): %v", err)
+	}
+	// The caller neither reads nor closes the stream before the next command.
+	if _, err := physical.ExecContext(context.Background(), "INSERT INTO t VALUES (1)", nil); err != nil {
+		t.Fatalf("ExecContext with an abandoned COPY stream open: %v", err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Errorf("Close of the drained stream: %v", err)
+	}
+	_ = physical.Close()
+}
+
+// TestPrepareCopyInRejectsServerSideSource proves a server-side COPY source is
+// refused before the statement reaches the server.
+func TestPrepareCopyInRejectsServerSideSource(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		// The rejected Prepare must not touch the wire.
+		waitTerminate(peer)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	physical.txStatus = wire.StatusInTransaction
+	for _, statement := range []string{
+		"COPY t FROM '/tmp/data.csv'",
+		"COPY t FROM PROGRAM 'cat /tmp/data.csv'",
+	} {
+		if _, err := physical.PrepareContext(context.Background(), statement); !errors.Is(err, errCopySourceUnsupported) {
+			t.Fatalf("PrepareContext(%q) error = %v, want %v", statement, err, errCopySourceUnsupported)
+		}
+	}
+	if physical.netConn == nil {
+		t.Error("a rejected COPY source retired the connection")
+	}
+	_ = physical.Close()
+}
+
+// TestPrepareCopyInHonoursContext proves the COPY handshake is bounded by the
+// caller's context instead of clearing the socket deadline.
+func TestPrepareCopyInHonoursContext(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		// Never answer: the prepare must give up on its own.
+		waitTerminate(peer)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	physical.txStatus = wire.StatusInTransaction
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := physical.PrepareContext(ctx, CopyIn("t", "a")); err == nil {
+		t.Fatal("PrepareContext succeeded against a silent peer")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("PrepareContext blocked %v, want the context deadline to bound it", elapsed)
+	}
+}
+
+// TestCopyInTextRejectsByteValue proves a []byte row value is refused with
+// CopyFail instead of being sent literally, where the server may decode it as a
+// bytea escape.
+func TestCopyInTextRejectsByteValue(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if !peerBegin(peer) {
+			return
+		}
+		if !peerCopyIn(peer, 1) {
+			return
+		}
+		_, _, failed, err := readCopyStream(peer)
+		if err != nil {
+			peer.Errorf("copy stream: %v", err)
+			return
+		}
+		if !strings.Contains(failed, "[]byte") {
+			peer.Errorf("CopyFail reason = %q, want the []byte rejection", failed)
+		}
+		_ = peer.ErrorResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: testSeverity},
+			wire.ErrorField{Code: wire.ErrorCode, Value: "57014"},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: "COPY aborted"},
+		)
+		_ = peer.ReadyForQuery(wire.StatusFailedTransaction)
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.CommandComplete("ROLLBACK")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	tx, err := physical.BeginTx(context.Background(), driver.TxOptions{})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	prepared, err := physical.PrepareContext(context.Background(), CopyIn("t", "a"))
+	if err != nil {
+		t.Fatalf("PrepareContext: %v", err)
+	}
+	stream := prepared.(*copyIn)
+	if _, err := stream.Exec([]driver.Value{[]byte(`\x41`)}); !errors.Is(err, errCopyByteValue) {
+		t.Fatalf("Exec error = %v, want %v", err, errCopyByteValue)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback after a rejected row: %v", err)
+	}
+}
+
+// deadlineRecorder records the last socket deadline the driver installed.
+type deadlineRecorder struct {
+	net.Conn
+	last time.Time
+}
+
+func (r *deadlineRecorder) SetDeadline(deadline time.Time) error {
+	r.last = deadline
+	return nil
+}
+
+// TestCopyInCompletionIsBounded proves disarm clears the stale deadline flag, so a
+// completion wait with no caller deadline still installs its own bound.
+func TestCopyInCompletionIsBounded(t *testing.T) {
+	recorder := &deadlineRecorder{}
+	stream := &copyIn{conn: &conn{netConn: recorder}, done: make(chan struct{}), affected: -1}
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Hour))
+	defer cancel()
+	stream.arm(ctx)
+	stream.disarm()
+	if !recorder.last.IsZero() {
+		t.Fatalf("disarm left deadline %v installed", recorder.last)
+	}
+	stream.boundCompletion()
+	if recorder.last.IsZero() {
+		t.Fatal("boundCompletion installed no deadline after disarm")
+	}
+	if remaining := time.Until(recorder.last); remaining > copyInCompletionTimeout+time.Second {
+		t.Errorf("completion bound = %v, want at most %v", remaining, copyInCompletionTimeout)
+	}
+}
 
 // peerBegin answers BEGIN and leaves the session in a transaction.
 func peerBegin(peer *testpeer.Conn) bool {
@@ -306,12 +515,29 @@ func TestCopyInRawStatementHelpers(t *testing.T) {
 		CopyInRawBinary("t", "a"):                    true,
 		`COPY t (format) FROM STDIN`:                 false,
 		`COPY t (a) FROM STDIN WITH (FORMAT csv)`:    true,
+		`COPY t (a) FROM STDIN WITH (FORMAT 'csv')`:  true,
+		`COPY t (a) FROM STDIN WITH (FORMAT "csv")`:  true,
+		`COPY t (a) FROM STDIN CSV`:                  true,
+		`COPY t (a) FROM STDIN WITH CSV`:             true,
+		`COPY t (a) FROM STDIN WITH (FORMAT BINARY)`: true,
 		`COPY t (a) FROM STDIN WITH (FORMAT text)`:   true,
 		`COPY t (a) FROM STDIN WITH (DELIMITER ';')`: false,
+		`COPY t (a) FROM STDIN WITH (NULL 'csv')`:    false,
 	} {
-		if got := copyInIsRaw(query); got != want {
+		got, err := copyInIsRaw(query)
+		if err != nil {
+			t.Errorf("copyInIsRaw(%q): %v", query, err)
+			continue
+		}
+		if got != want {
 			t.Errorf("copyInIsRaw(%q) = %t, want %t", query, got, want)
 		}
+	}
+	if _, err := copyInIsRaw(`COPY t (a) FROM STDIN WITH (FORMAT xml)`); err == nil {
+		t.Error("copyInIsRaw accepted an unsupported COPY format")
+	}
+	if _, err := copyInIsRaw(`COPY t (a) FROM STDIN WITH (FORMAT)`); err == nil {
+		t.Error("copyInIsRaw accepted a FORMAT option without a value")
 	}
 }
 

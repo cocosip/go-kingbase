@@ -4,8 +4,57 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math"
 	"testing"
 )
+
+// TestDecodeErrorFieldsIsBounded keeps one frame from expanding into an
+// unbounded field slice before the driver has authenticated the server.
+func TestDecodeErrorFieldsIsBounded(t *testing.T) {
+	payload := make([]byte, 0, 3*(MaxErrorFields+8))
+	for i := 0; i < MaxErrorFields+8; i++ {
+		payload = append(payload, 'M', 'x', 0)
+	}
+	if _, err := DecodeErrorFields(payload); err == nil {
+		t.Fatalf("DecodeErrorFields accepted %d fields, want an error", MaxErrorFields+8)
+	}
+}
+
+// TestDecodeSASLMechanismsIsBounded keeps a SASL offer from expanding into an
+// unbounded mechanism list.
+func TestDecodeSASLMechanismsIsBounded(t *testing.T) {
+	payload := []byte{0, 0, 0, 10}
+	for i := 0; i < MaxSASLMechanisms+8; i++ {
+		payload = append(payload, 'M', 0)
+	}
+	if _, err := DecodeAuthentication(payload); err == nil {
+		t.Fatalf("DecodeAuthentication accepted %d mechanisms, want an error", MaxSASLMechanisms+8)
+	}
+}
+
+// TestDecoderBytesRejectsOversizedLength pins the overflow-safe bounds check: a
+// declared length near the int32 limit is a truncation error, not a bounds panic.
+func TestDecoderBytesRejectsOversizedLength(t *testing.T) {
+	d := decoder{data: []byte{1, 2, 3}}
+	for _, n := range []int{math.MaxInt32, math.MaxInt32 - 2, len(d.data) + 1} {
+		if _, err := d.bytes(n); err == nil {
+			t.Errorf("decoder.bytes(%d) accepted a length past the payload", n)
+		}
+	}
+}
+
+// TestDecodeCopyInResponseRejectsUnknownFormat pins the format byte contract.
+func TestDecodeCopyInResponseRejectsUnknownFormat(t *testing.T) {
+	if _, err := DecodeCopyInResponse([]byte{9, 0, 0}); err == nil {
+		t.Fatal("DecodeCopyInResponse accepted an unknown format")
+	}
+	for _, format := range []byte{0, 1} {
+		got, err := DecodeCopyInResponse([]byte{format, 0, 0})
+		if err != nil || got.Format != int8(format) {
+			t.Errorf("DecodeCopyInResponse(%d) = %+v, %v", format, got, err)
+		}
+	}
+}
 
 // chunkReader returns its data in chunks of at most n bytes to simulate TCP
 // splits and coalescing.

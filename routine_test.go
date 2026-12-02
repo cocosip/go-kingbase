@@ -80,3 +80,19 @@ func TestRewriteRoutineRequiresAcceptedProfile(t *testing.T) {
 		}
 	}
 }
+
+// TestRoutineConvenienceLeavesStatementsAlone proves a bare SQL statement is not
+// rewritten into a procedure call for a profile that offers the convenience rule.
+func TestRoutineConvenienceLeavesStatementsAlone(t *testing.T) {
+	physical := &conn{mode: ModeSQLServer}
+	for _, query := range []string{"CHECKPOINT", "commit", "VACUUM", "BEGIN", "ANALYZE", "ROLLBACK"} {
+		if got := physical.rewriteRoutine(query); got != query {
+			t.Errorf("SQLServer rewriteRoutine(%q) = %q, want unchanged", query, got)
+		}
+	}
+	for _, query := range []string{"my_proc", "dbo.my_proc"} {
+		if got := physical.rewriteRoutine(query); got != "EXEC "+query {
+			t.Errorf("SQLServer rewriteRoutine(%q) = %q, want EXEC prefix", query, got)
+		}
+	}
+}

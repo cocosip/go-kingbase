@@ -2,6 +2,7 @@ package kingbase
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"io"
@@ -13,6 +14,123 @@ import (
 	"github.com/cocosip/go-kingbase/internal/testpeer"
 	"github.com/cocosip/go-kingbase/internal/wire"
 )
+
+// TestQueryBatchKeepsLaterResultSet proves a simple-query batch whose first
+// statement returns no columns still yields the later statement's rows instead of
+// an empty result.
+func TestQueryBatchKeepsLaterResultSet(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		if err := peer.CommandComplete("SET"); err != nil {
+			peer.Errorf("CommandComplete(SET): %v", err)
+			return
+		}
+		if err := peer.RowDescription(selectColumns()); err != nil {
+			peer.Errorf("RowDescription: %v", err)
+			return
+		}
+		if err := peer.DataRow([][]byte{[]byte("1"), []byte(testHello)}); err != nil {
+			peer.Errorf("DataRow: %v", err)
+			return
+		}
+		if err := peer.CommandComplete("SELECT 1"); err != nil {
+			peer.Errorf("CommandComplete(SELECT): %v", err)
+			return
+		}
+		if err := peer.ReadyForQuery(wire.StatusIdle); err != nil {
+			peer.Errorf("ReadyForQuery: %v", err)
+			return
+		}
+		waitTerminate(peer)
+	})
+	db := sql.OpenDB(newConnector(peerConfig(t, srv, "")))
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, "SET search_path = public; SELECT id, name FROM t")
+	if err != nil {
+		t.Fatalf("QueryContext: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	columns, err := rows.Columns()
+	if err != nil {
+		t.Fatalf("Columns: %v", err)
+	}
+	if len(columns) != 2 {
+		t.Fatalf("Columns() = %v, want the second statement's result set", columns)
+	}
+	if !rows.Next() {
+		t.Fatalf("Next = false with err %v, want the interleaved row", rows.Err())
+	}
+	var id int64
+	var name string
+	if err := rows.Scan(&id, &name); err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if id != 1 || name != testHello {
+		t.Errorf("row = %d, %q, want 1, %q", id, name, testHello)
+	}
+	if rows.Next() {
+		t.Error("Next returned a second row")
+	}
+	if err := rows.Err(); err != nil {
+		t.Errorf("rows.Err = %v", err)
+	}
+}
+
+// TestCommandSentResetsPerCommand proves the uncertainty flag does not leak from
+// an earlier command into a later pre-send failure.
+func TestCommandSentResetsPerCommand(t *testing.T) {
+	c := &conn{commandSent: true}
+	_, err := c.ExecContext(context.Background(), "SELECT 1", nil)
+	if err == nil {
+		t.Fatal("Exec on a connection without a socket succeeded")
+	}
+	var uncertainErr *UncertainError
+	if errors.As(err, &uncertainErr) {
+		t.Errorf("error = %v, want a retryable pre-send failure", err)
+	}
+	if !errors.Is(err, driver.ErrBadConn) {
+		t.Errorf("error = %v, want ErrBadConn", err)
+	}
+}
+
+// TestSetTxStatusRejectsUnknownStatus proves a malformed ReadyForQuery byte is
+// rejected instead of being stored as a transaction state.
+func TestSetTxStatusRejectsUnknownStatus(t *testing.T) {
+	c := &conn{txStatus: wire.StatusIdle}
+	if err := c.setTxStatus([]byte{'X'}); err == nil {
+		t.Fatal("setTxStatus accepted an unknown status byte")
+	}
+	if c.txStatus != wire.StatusIdle {
+		t.Errorf("txStatus = %q after a rejected byte, want idle", c.txStatus)
+	}
+	for _, status := range []byte{wire.StatusIdle, wire.StatusInTransaction, wire.StatusFailedTransaction} {
+		if err := c.setTxStatus([]byte{status}); err != nil {
+			t.Errorf("setTxStatus(%q): %v", status, err)
+		}
+	}
+}
+
+// TestQueryRejectsOutArgument proves sql.Out is refused by Query instead of
+// reaching the parameter encoder.
+func TestQueryRejectsOutArgument(t *testing.T) {
+	out, err := newOutArgument(sql.Out{Dest: new(int64)})
+	if err != nil {
+		t.Fatalf("newOutArgument: %v", err)
+	}
+	c := &conn{}
+	_, err = c.QueryContext(context.Background(), "SELECT 1",
+		[]driver.NamedValue{{Ordinal: 1, Value: out}})
+	if !errors.Is(err, errOutThroughQuery) {
+		t.Fatalf("QueryContext error = %v, want %v", err, errOutThroughQuery)
+	}
+}
 
 func startupOK(peer *testpeer.Conn) bool {
 	if _, err := peer.ReadStartup(); err != nil {

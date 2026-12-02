@@ -143,3 +143,34 @@ func TestResetSessionIdleIsNoop(t *testing.T) {
 		t.Fatalf("ResetSession on idle connection: %v", err)
 	}
 }
+
+// TestResetSessionReportsBadConn proves a failed reset retires the connection
+// instead of returning an error database/sql would ignore.
+func TestResetSessionReportsBadConn(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.ErrorResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: testSeverity},
+			wire.ErrorField{Code: wire.ErrorCode, Value: "25P02"},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: "current transaction is aborted"},
+		)
+		_ = peer.ReadyForQuery(wire.StatusFailedTransaction)
+		waitTerminate(peer)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	physical.txStatus = wire.StatusInTransaction
+	if err := physical.ResetSession(context.Background()); !errors.Is(err, driver.ErrBadConn) {
+		t.Fatalf("ResetSession error = %v, want ErrBadConn", err)
+	}
+	if physical.netConn != nil {
+		t.Error("connection was not retired after a failed reset")
+	}
+}

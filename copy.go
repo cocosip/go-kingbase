@@ -44,6 +44,18 @@ var (
 	// errCopyOutWithoutData reports a COPY that completed without sending a
 	// payload, such as a server-side COPY to a file the driver does not inspect.
 	errCopyOutWithoutData = errors.New("kingbase: COPY completed without returning data; server-side COPY TO a file is not supported")
+	// errCopySourceUnsupported reports a COPY the driver cannot stream row by
+	// row because the server, not the caller, supplies the input.
+	errCopySourceUnsupported = errors.New("kingbase: only COPY ... FROM STDIN can be prepared; a server-side COPY FROM a file or program is not supported")
+	// errCopyFailedTx distinguishes a failed transaction from no transaction at
+	// all, so the caller learns why the stream cannot start.
+	errCopyFailedTx = errors.New("kingbase: COPY FROM STDIN is not possible in a failed transaction; roll back first")
+	// errCopyStreamAbandoned is the CopyFail reason for a stream the caller left
+	// unfinished before running another command.
+	errCopyStreamAbandoned = errors.New("kingbase: COPY stream was abandoned before it completed")
+	// errCopyByteValue reports a raw byte slice in a row-framed COPY: without the
+	// target column type neither the literal nor the hex spelling is safe.
+	errCopyByteValue = errors.New("kingbase: a []byte value cannot be imported by a row-framed COPY; pass text as string, or use CopyInBinary/CopyInRawBinary for byte payloads")
 	// errUnexpectedCopyResponse reports a COPY response on a command the driver
 	// did not start a copy stream for, so the payload cannot be consumed.
 	errUnexpectedCopyResponse = errors.New("kingbase: unexpected COPY response")
@@ -95,10 +107,14 @@ func QuoteIdentifier(name string) string {
 
 // isCopyStatement reports whether the first keyword is COPY. Leading whitespace
 // is ignored; a statement that hides COPY behind a leading comment is ordinary
-// SQL.
+// SQL. The keyword must end at a word boundary, so an ordinary statement whose
+// first word merely begins with COPY is not captured.
 func isCopyStatement(query string) bool {
 	query = strings.TrimLeft(query, " \t\r\n")
-	return len(query) >= 4 && strings.EqualFold(query[:4], "COPY")
+	if len(query) < 4 || !strings.EqualFold(query[:4], "COPY") {
+		return false
+	}
+	return len(query) == 4 || !isIdentifierByte(query[4])
 }
 
 // isCopyOutStatement reports whether the statement streams server data to the
@@ -118,21 +134,27 @@ func isCopyOutStatement(query string) bool {
 	return false
 }
 
+// copyDirection reports whether the statement copies from STDIN or to STDOUT.
+// The direction keyword is matched outside quoted text, identifiers, comments and
+// parenthesized subqueries, so only the real COPY direction is seen.
+func copyDirection(query string) (fromStdin, toStdout bool) {
+	tokens := sqlKeywords(query)
+	for i := 0; i+1 < len(tokens); i++ {
+		switch tokens[i] {
+		case "from":
+			return tokens[i+1] == "stdin", false
+		case "to":
+			return false, tokens[i+1] == "stdout"
+		}
+	}
+	return false, false
+}
+
 // sqlKeywords returns the lowercase unquoted keywords of a statement in order.
 // String literals, quoted identifiers, comments and dollar-quoted bodies are
 // skipped, so only real SQL keywords remain; words nested in parentheses are
 // left out because a subquery cannot change the COPY direction.
 func sqlKeywords(query string) []string {
-	return scanKeywords(query, true)
-}
-
-// allSQLKeywords returns every unquoted keyword including the words inside
-// parentheses, which is how the COPY options are read.
-func allSQLKeywords(query string) []string {
-	return scanKeywords(query, false)
-}
-
-func scanKeywords(query string, topLevelOnly bool) []string {
 	var keywords []string
 	depth := 0
 	for i := 0; i < len(query); {
@@ -164,7 +186,7 @@ func scanKeywords(query string, topLevelOnly bool) []string {
 			i++
 		case isIdentifierStart(c):
 			end := identifierEnd(query, i)
-			if !topLevelOnly || depth == 0 {
+			if depth == 0 {
 				keywords = append(keywords, strings.ToLower(query[i:end]))
 			}
 			i = end
@@ -208,7 +230,12 @@ func (c *conn) queryCopyOut(ctx context.Context, query string) (driver.Rows, err
 				c.retire()
 				return nil, uncertain(fmt.Errorf("kingbase: malformed CopyOutResponse: %w", err))
 			}
-			return &copyOutRows{conn: c, format: response.Format}, nil
+			// The stream owns the wire until it is drained, so a command issued
+			// while database/sql still holds these rows finishes it first
+			// instead of reading its payload as that command's response.
+			stream := &copyOutRows{conn: c, format: response.Format}
+			c.setActiveRows(stream)
+			return stream, nil
 		case wire.MsgErrorResponse:
 			return nil, commandError(serverError(payload), c.drainToReady())
 		case wire.MsgCommandComplete, wire.MsgEmptyQueryResponse:
@@ -252,21 +279,116 @@ func CopyInRawBinarySchema(schema, table string, columns ...string) string {
 		copyColumnList(columns) + " FROM STDIN WITH (FORMAT binary)"
 }
 
-// copyInIsRaw reports whether the statement names an explicit COPY FORMAT, which
-// makes every Exec argument one raw payload chunk instead of a row. A column
-// named "format" does not match because the value after it is not a format name.
-func copyInIsRaw(query string) bool {
-	keywords := allSQLKeywords(query)
-	for i := 0; i+1 < len(keywords); i++ {
-		if keywords[i] != "format" {
-			continue
-		}
-		switch keywords[i+1] {
-		case "text", "csv", "binary":
-			return true
+// copyFormat is the COPY data format named by the statement.
+type copyFormat uint8
+
+const (
+	copyFormatText copyFormat = iota
+	copyFormatCSV
+	copyFormatBinary
+)
+
+// copyInIsRaw reports whether the statement names an explicit COPY format, which
+// makes every Exec argument one raw payload chunk instead of a row. Both FORMAT
+// option spellings and the legacy bare CSV/BINARY form are recognised, and a
+// format the driver cannot frame as rows is rejected before the statement is
+// sent instead of being streamed with row escaping.
+func copyInIsRaw(query string) (bool, error) {
+	_, explicit, err := copyFormatOption(query)
+	return explicit, err
+}
+
+// copyFormatOption reads the format named after the STDIN source. The value may
+// be a bare word (WITH (FORMAT csv)) or a single-quoted string (WITH (FORMAT
+// 'csv')), and the legacy COPY ... FROM STDIN CSV form omits the option name.
+func copyFormatOption(query string) (copyFormat, bool, error) {
+	afterSource := false
+	pendingFormat := false
+	for i := 0; i < len(query); {
+		c := query[i]
+		switch {
+		case c == '-' && i+1 < len(query) && query[i+1] == '-':
+			if end := strings.IndexByte(query[i:], '\n'); end >= 0 {
+				i += end + 1
+			} else {
+				return copyFormatText, false, nil
+			}
+		case c == '/' && i+1 < len(query) && query[i+1] == '*':
+			i = skipBlockComment(query, i)
+		case c == '\'':
+			end := skipQuoted(query, i, false)
+			value := query[i+1 : max(i+1, end-1)]
+			if afterSource && pendingFormat {
+				format, err := parseCopyFormat(value)
+				return format, err == nil, err
+			}
+			pendingFormat = false
+			i = end
+		case c == '"':
+			end := skipQuoted(query, i, false)
+			if afterSource && pendingFormat {
+				// FORMAT also accepts a quoted identifier, which is how a
+				// reserved word would be spelled.
+				value := strings.ReplaceAll(query[i+1:max(i+1, end-1)], `""`, `"`)
+				format, err := parseCopyFormat(value)
+				return format, err == nil, err
+			}
+			pendingFormat = false
+			i = end
+		case c == '$':
+			if end, ok := dollarQuoteAt(query, i); ok {
+				i = end
+			} else {
+				i++
+			}
+		case isIdentifierStart(c):
+			end := identifierEnd(query, i)
+			word := strings.ToLower(query[i:end])
+			i = end
+			if word == "stdin" {
+				afterSource = true
+				continue
+			}
+			if !afterSource {
+				// The target relation and its column list precede the source.
+				continue
+			}
+			if pendingFormat {
+				format, err := parseCopyFormat(word)
+				return format, err == nil, err
+			}
+			switch word {
+			case "format":
+				pendingFormat = true
+			case "csv":
+				return copyFormatCSV, true, nil
+			case "binary":
+				return copyFormatBinary, true, nil
+			case "text":
+				return copyFormatText, true, nil
+			}
+		default:
+			i++
 		}
 	}
-	return false
+	if pendingFormat {
+		return copyFormatText, false, errors.New("kingbase: COPY FORMAT option has no value")
+	}
+	return copyFormatText, false, nil
+}
+
+// parseCopyFormat maps a COPY format name to its kind.
+func parseCopyFormat(value string) (copyFormat, error) {
+	switch strings.ToLower(value) {
+	case "text":
+		return copyFormatText, nil
+	case "csv":
+		return copyFormatCSV, nil
+	case "binary":
+		return copyFormatBinary, nil
+	default:
+		return copyFormatText, fmt.Errorf("kingbase: unsupported COPY format %s", boundedValue(value))
+	}
 }
 
 // copyOutRows streams the payload of one COPY TO STDOUT response. Chunk
@@ -342,6 +464,7 @@ func (r *copyOutRows) Close() error {
 		return nil
 	}
 	r.closed = true
+	r.conn.clearActiveRows(r)
 	if r.ready {
 		return nil
 	}
@@ -384,6 +507,7 @@ func (r *copyOutRows) Close() error {
 // fail retires the connection after a protocol or I/O failure.
 func (r *copyOutRows) fail() {
 	r.closed = true
+	r.conn.clearActiveRows(r)
 	r.conn.retire()
 }
 
@@ -391,13 +515,23 @@ func (r *copyOutRows) fail() {
 // connection. The COPY statement is sent immediately; the returned statement
 // accepts rows until Exec is called without values or Close.
 func (c *conn) prepareCopyIn(ctx context.Context, query string) (driver.Stmt, error) {
-	if isCopyOutStatement(query) {
+	fromStdin, toStdout := copyDirection(query)
+	if toStdout {
 		return nil, errCopyOutPrepared
+	}
+	if !fromStdin {
+		// A server-side COPY FROM a file or program completes while the driver
+		// waits for a copy stream that never starts, so it is refused before the
+		// statement reaches the server.
+		return nil, errCopySourceUnsupported
 	}
 	if c.inNotice.Load() > 0 {
 		return nil, errNoticeReentry
 	}
 	if c.txStatus != wire.StatusInTransaction {
+		if c.txStatus == wire.StatusFailedTransaction {
+			return nil, errCopyFailedTx
+		}
 		return nil, errCopyOutsideTx
 	}
 	if c.currentCopy() != nil {
@@ -411,19 +545,33 @@ func (c *conn) prepareCopyIn(ctx context.Context, query string) (driver.Stmt, er
 	if err != nil {
 		return nil, err
 	}
-	raw := !typed && copyInIsRaw(query)
-	// The prepare context covers only handing the statement to the server; row
-	// contexts bound the stream, so no deadline or cancel watcher stays armed
-	// here.
-	_ = c.netConn.SetDeadline(time.Time{})
+	raw, err := copyInIsRaw(query)
+	if err != nil {
+		return nil, err
+	}
+	raw = raw && !typed
+	// The statement is an ordinary command until the server starts the copy
+	// stream: it owns the wire, and the caller's deadline and cancellation bound
+	// the handshake instead of being cleared.
+	if err := c.beginCommand(ctx); err != nil {
+		return nil, err
+	}
 	c.commandSent = true
 	if err := c.writer.WriteMessage(wire.MsgQuery, wire.EncodeQuery(query)); err != nil {
 		c.retire()
 		return nil, uncertain(fmt.Errorf("kingbase: send COPY: %w", err))
 	}
 	format, err := c.awaitCopyInResponse(raw || typed)
+	// Row contexts bound the stream that follows, so the prepare exchange ends
+	// here.
+	c.endCommand()
 	if err != nil {
 		return nil, err
+	}
+	if c.netConn == nil {
+		// The caller's context was cancelled as the server entered copy mode:
+		// the statement reached the server but the stream never started.
+		return nil, uncertain(errors.New("kingbase: canceled while starting COPY"))
 	}
 	if typed && format != 1 {
 		c.retire()
@@ -774,7 +922,7 @@ func (ci *copyIn) Close() error {
 // (for example a rollback). It waits for the server's terminal state.
 func (ci *copyIn) shutdown() {
 	if !ci.doneClosed() {
-		ci.abort(errCopyInProgress)
+		ci.abort(errCopyStreamAbandoned)
 	}
 	ci.boundCompletion()
 	_ = ci.complete()
@@ -835,6 +983,9 @@ func (ci *copyIn) flush() error {
 // goroutine. It is idempotent, so Exec, Close and a following command can all
 // observe the same terminal state.
 func (ci *copyIn) complete() error {
+	// A caller that left the stream unfinished (an abort, a close, a following
+	// command) must not wait forever for a peer that never answers.
+	ci.boundCompletion()
 	<-ci.done
 	ci.disarm()
 	ci.conn.clearActiveCopy(ci)
@@ -987,6 +1138,9 @@ func (ci *copyIn) disarm() {
 	ci.mu.Lock()
 	stop := ci.stop
 	ci.stop = nil
+	// The row context's deadline left with the socket deadline, so a later
+	// completion wait installs its own bound instead of believing one is armed.
+	ci.deadline = false
 	ci.mu.Unlock()
 	if stop != nil {
 		stop()
@@ -1052,6 +1206,12 @@ func (ci *copyIn) rowsAffected() int64 {
 func appendCopyValue(buf []byte, value driver.Value) ([]byte, error) {
 	if value == nil {
 		return append(buf, '\\', 'N'), nil
+	}
+	if _, isBytes := value.([]byte); isBytes {
+		// A byte slice has no spelling the driver can verify without the target
+		// column type: sending it literally corrupts bytea escapes, and
+		// hex-encoding it would corrupt a text column.
+		return nil, errCopyByteValue
 	}
 	text, err := encodeParameter(value)
 	if err != nil {

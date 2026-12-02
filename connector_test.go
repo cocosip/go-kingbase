@@ -78,7 +78,7 @@ func TestConnectorPinsConfigurationSnapshot(t *testing.T) {
 
 func TestConnectorPinsEndpointSlices(t *testing.T) {
 	cfg := &Config{
-		User:  "alice",
+		User:  testUser,
 		Hosts: []string{"first"},
 		Ports: []int{1111},
 	}

@@ -116,12 +116,10 @@ func (k copyKind) String() string {
 // that row is imported. A zero-argument Exec finishes the stream. Use
 // CopyInRawBinary to forward an already encoded payload instead.
 func CopyInBinary(table string, columns ...string) string {
-	names := make([]string, len(columns))
-	for i, column := range columns {
-		names[i] = QuoteIdentifier(column)
-	}
-	return "COPY " + QuoteIdentifier(table) + " (" + strings.Join(names, ", ") +
-		") FROM STDIN WITH (FORMAT binary) " + copyBinaryMarker
+	// An empty column list is omitted: '()' is not valid COPY grammar, and the
+	// typed path reports the missing columns before anything is sent.
+	return "COPY " + QuoteIdentifier(table) + copyColumnList(columns) +
+		" FROM STDIN WITH (FORMAT binary) " + copyBinaryMarker
 }
 
 // copyKindForType maps one catalog type to its binary encoder. Selection is
@@ -300,7 +298,13 @@ func copyBinaryStatement(query string) (string, []string, bool, error) {
 		if token.kind != sqlTokenWord && token.kind != sqlTokenQuotedIdentifier {
 			return "", nil, true, errors.New("kingbase: typed binary COPY column list is malformed")
 		}
-		columns = append(columns, token.text)
+		if token.kind == sqlTokenQuotedIdentifier {
+			columns = append(columns, token.text)
+		} else {
+			// An unquoted identifier folds to lower case, which is how the
+			// catalog stores the attribute name.
+			columns = append(columns, foldIdentifier(token.text))
+		}
 	}
 	if len(columns) == 0 {
 		return "", nil, true, errors.New("kingbase: typed binary COPY must name its columns")

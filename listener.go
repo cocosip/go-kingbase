@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
 	"sync"
 
 	"github.com/cocosip/go-kingbase/internal/wire"
@@ -80,6 +81,13 @@ func NewListener(ctx context.Context, cfg *Config, channels ...string) (*Listene
 		conn:     connection,
 		channels: channels,
 		wake:     make(chan struct{}, 1),
+	}
+	if connection.noticeDropped.Load() {
+		// A notification arrived while the subscription was still being
+		// established and could not be queued; the caller must not believe the
+		// stream is complete. Report it like a queue overflow.
+		listener.lost = true
+		listener.err = ErrNotificationGap
 	}
 	go listener.read()
 	return listener, nil

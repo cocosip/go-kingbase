@@ -224,7 +224,11 @@ func (c *conn) probeCatalog(ctx context.Context, catalog *typeCatalog, candidate
 	if closeErr != nil {
 		return false, false, fmt.Errorf("kingbase: load type catalog: %w", closeErr)
 	}
-	if candidate.full && len(catalog.byOID) == 0 {
+	// A candidate that returned no rows at all is a broken relation, not a
+	// usable catalog: publishing it would leave every type opaque without a
+	// cause. Only the names-only query may legitimately run before the map is
+	// populated, and only by name.
+	if len(catalog.byOID) == 0 && len(catalog.names) == 0 {
 		return false, false, fmt.Errorf("kingbase: load type catalog: %s returned no type rows", candidate.label)
 	}
 	return true, false, nil

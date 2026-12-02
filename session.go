@@ -3,7 +3,6 @@ package kingbase
 import (
 	"context"
 	"database/sql/driver"
-	"errors"
 
 	"github.com/cocosip/go-kingbase/internal/wire"
 )
@@ -23,12 +22,9 @@ func (c *conn) ResetSession(ctx context.Context) error {
 		return nil
 	}
 	if _, err := c.ExecContext(ctx, transactionVerb(c.mode, "ROLLBACK"), nil); err != nil {
-		// A refusal from a notice handler happened before anything was sent and
-		// leaves the connection untouched; retiring it would lose a healthy
-		// session the handler was only inspecting.
-		if errors.Is(err, errNoticeReentry) {
-			return err
-		}
+		// database/sql only discards a connection for ErrBadConn, so any other
+		// error would pool a connection that may still be inside a transaction.
+		// Retire it instead of trusting the caller to notice.
 		c.retire()
 		return driver.ErrBadConn
 	}

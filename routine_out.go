@@ -18,6 +18,10 @@ type outArgument struct {
 	input driver.Value
 }
 
+// errOutThroughQuery reports a sql.Out argument passed to Query, where the
+// caller has no way to receive the output value.
+var errOutThroughQuery = errors.New("kingbase: sql.Out arguments are only supported by Exec; Query cannot return an output value")
+
 func newOutArgument(out sql.Out) (outArgument, error) {
 	if out.Dest == nil {
 		return outArgument{}, errors.New("sql.Out.Dest is nil")

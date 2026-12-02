@@ -31,13 +31,18 @@ func TestIntervalBinaryMatchesText(t *testing.T) {
 		want   string
 	}{
 		{"mixed fields", fourHoursFiveMinutesSix, 3, 14, "1 year 2 mons 3 days 04:05:06"},
-		{"negative components", -int64(1*60*60+2*60+3) * microsPerSecond, -2, -1, "-1 mon -2 days -01:02:03"},
+		{"negative components", -int64(1*60*60+2*60+3) * microsPerSecond, -2, -1, "-1 mons -2 days -01:02:03"},
 		{"zero", 0, 0, 0, "00:00:00"},
 		{"days only", 0, 1, 0, "1 day"},
 		{"large hours", 25 * microsPerHour, 0, 0, "25:00:00"},
 		{"fraction", 1*microsPerSecond + 123_400, 0, 0, "00:00:01.1234"},
 		{"year only", 0, 0, 12, "1 year"},
 		{"negative time only", -microsPerSecond, 0, 0, "-00:00:01"},
+		// Spelled the way the server's interval_out prints them.
+		{"negative day, positive time", fourHoursFiveMinutesSix, -1, 0, "-1 days +04:05:06"},
+		{"positive day, negative time", -fourHoursFiveMinutesSix, 1, 0, "1 day -04:05:06"},
+		{"negative month, positive day", fourHoursFiveMinutesSix, 3, -10, "-10 mons +3 days 04:05:06"},
+		{"double negative months", 0, 0, -13, "-1 years -1 mons"},
 	}
 	for _, testCase := range cases {
 		got, ok := intervalBinaryValue(intervalPayload(testCase.micros, testCase.days, testCase.months))

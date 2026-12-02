@@ -25,7 +25,9 @@ const (
 // a later one is shortened. The connection is retired afterwards (see
 // endCommand), so a cancel that loses the race cannot abort the next command.
 func (c *conn) startCancel(socket net.Conn, deadline time.Time) {
-	if c.backendPID == 0 && c.backendSecret == 0 {
+	// Either half being zero means the server never supplied a usable cancel
+	// key, so the request cannot be addressed.
+	if c.backendPID == 0 || c.backendSecret == 0 {
 		_ = socket.SetDeadline(time.Unix(1, 0))
 		return
 	}

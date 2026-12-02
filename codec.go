@@ -180,12 +180,22 @@ func textValue(mode CompatibilityMode, schema, name string, data []byte, locatio
 		}
 		return nil, true, textConversionError(name, data)
 	case pgTypeFloat4, pgTypeFloat8:
-		if value, err := strconv.ParseFloat(string(data), 64); err == nil {
+		// float4 has no more precision than float32: parsing it as float64 would
+		// report a value the binary format and the server both reject.
+		bits := 64
+		if name == pgTypeFloat4 {
+			bits = 32
+		}
+		if value, err := strconv.ParseFloat(string(data), bits); err == nil {
 			return value, true, nil
 		}
 		return nil, true, textConversionError(name, data)
 	case pgTypeBytea:
-		return decodeBytea(data), true, nil
+		value, err := decodeBytea(data)
+		if err != nil {
+			return nil, true, err
+		}
+		return value, true, nil
 	case pgTypeDate:
 		value, err := parseDate(string(data))
 		if err != nil {
@@ -448,16 +458,17 @@ func strictBool(value string) (bool, bool) {
 
 // decodeBytea decodes a bytea text value. The hex form is \x<hex>; the legacy
 // escape form, which the blob domain over bytea always emits, doubles a literal
-// backslash and writes every other byte as \ooo.
-func decodeBytea(data []byte) []byte {
+// backslash and writes every other byte as \ooo. A malformed hex form is a
+// conversion error: echoing the escaped bytes would hand the caller data the
+// server never stored.
+func decodeBytea(data []byte) ([]byte, error) {
 	if len(data) >= 2 && data[0] == '\\' && data[1] == 'x' {
 		decoded := make([]byte, hex.DecodedLen(len(data)-2))
-		if _, err := hex.Decode(decoded, data[2:]); err == nil {
-			return decoded
+		if _, err := hex.Decode(decoded, data[2:]); err != nil {
+			return nil, textConversionError(pgTypeBytea, data)
 		}
+		return decoded, nil
 	}
-	// A prefix that is not valid hex is not the hex form; the escape pass below
-	// leaves the backslash in place.
 	out := make([]byte, 0, len(data))
 	for i := 0; i < len(data); i++ {
 		if data[i] != '\\' || i+1 >= len(data) {
@@ -476,7 +487,7 @@ func decodeBytea(data []byte) []byte {
 		}
 		out = append(out, data[i])
 	}
-	return out
+	return out, nil
 }
 
 func isOctalByte(c byte) bool { return c >= '0' && c <= '7' }

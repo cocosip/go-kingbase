@@ -28,7 +28,11 @@ type conn struct {
 	reader      *wire.Reader
 	writer      *wire.Writer
 
-	params map[string]string
+	// params holds the server-reported session settings. paramsMu guards it and
+	// the session-zone cache: the COPY completion reader reports parameters on
+	// its own goroutine while the owning goroutine reads them.
+	paramsMu sync.Mutex
+	params   map[string]string
 	// mode is the effective compatibility mode after discovery: the validated
 	// server report, or an explicit declaration labelled as unverified.
 	mode             CompatibilityMode
@@ -56,7 +60,7 @@ type conn struct {
 	// command issued while it is open finishes that result first, so the wire is
 	// back at ReadyForQuery instead of leaving a stray terminator behind.
 	rowsMu     sync.Mutex
-	activeRows *rows
+	activeRows resultOwner
 	// stopWatch cancels the per-command context watcher that interrupts a
 	// stalled socket after cancellation.
 	stopWatch func() bool
@@ -64,6 +68,9 @@ type conn struct {
 	// inNotice counts running notice handlers on the protocol reader; the
 	// counter is atomic because COPY completes on a separate goroutine.
 	inNotice atomic.Int32
+	// noticeDropped records a notification consumed by a command's response:
+	// only a Listener can deliver one, and only after it owns the wire.
+	noticeDropped atomic.Bool
 
 	// sessionZone caches the server-reported session timezone so zone-less
 	// timestamptz text on listeners that omit the offset (measured MySQL mode)
@@ -77,10 +84,48 @@ type conn struct {
 // timezone; the listener also repeats an uppercase TIME_ZONE alias.
 const sessionTimeZoneParameter = "TimeZone"
 
+// A session that grows without a bound would let a server add memory one frame
+// at a time; real deployments report a few dozen small settings.
+const (
+	maxSessionParameters     = 256
+	maxSessionParameterBytes = 1 << 20
+)
+
+// parameter returns one server-reported session setting.
+func (c *conn) parameter(name string) (string, bool) {
+	c.paramsMu.Lock()
+	defer c.paramsMu.Unlock()
+	value, ok := c.params[name]
+	return value, ok
+}
+
+// setParameter records one server-reported session setting and invalidates the
+// cached session zone when the server changes it.
+func (c *conn) setParameter(name, value string) error {
+	c.paramsMu.Lock()
+	defer c.paramsMu.Unlock()
+	if _, exists := c.params[name]; !exists && len(c.params) >= maxSessionParameters {
+		return fmt.Errorf("kingbase: server reported more than %d session parameters", maxSessionParameters)
+	}
+	if len(value) > maxSessionParameterBytes {
+		return fmt.Errorf("kingbase: server reported a %d-byte value for session parameter %s",
+			len(value), boundedValue(name))
+	}
+	c.params[name] = value
+	if name == sessionTimeZoneParameter || name == "TIME_ZONE" {
+		c.sessionZoneName = ""
+		c.sessionZone = nil
+		c.sessionZoneErr = false
+	}
+	return nil
+}
+
 // sessionLocation returns the server-reported session timezone, or nil when the
 // listener did not report a loadable zone. A nil result keeps an offset-less
 // timestamptz value an explicit conversion error rather than a fabricated one.
 func (c *conn) sessionLocation() *time.Location {
+	c.paramsMu.Lock()
+	defer c.paramsMu.Unlock()
 	name := c.params[sessionTimeZoneParameter]
 	if name == "" {
 		name = c.params["TIME_ZONE"]
@@ -129,7 +174,9 @@ func (c *conn) handshake() error {
 			if err != nil {
 				return fmt.Errorf("kingbase: malformed ParameterStatus: %w", err)
 			}
-			c.params[name] = value
+			if err := c.setParameter(name, value); err != nil {
+				return err
+			}
 		case wire.MsgBackendKeyData:
 			pid, secret, err := wire.DecodeBackendKeyData(payload)
 			if err != nil {
@@ -143,10 +190,9 @@ func (c *conn) handshake() error {
 		case wire.MsgErrorResponse:
 			return serverError(payload)
 		case wire.MsgReadyForQuery:
-			if len(payload) != 1 {
-				return fmt.Errorf("kingbase: malformed ReadyForQuery")
+			if err := c.setTxStatus(payload); err != nil {
+				return err
 			}
-			c.txStatus = payload[0]
 			return c.validateStartup()
 		case wire.MsgNegotiateProtocolLevel:
 			return fmt.Errorf("kingbase: server does not support protocol 3.0")
@@ -231,31 +277,33 @@ func (c *conn) authenticateSCRAM(mechanisms []string) error {
 // readSASLData reads the next SASL authentication message and requires the
 // expected authentication code. A server error is preserved verbatim.
 func (c *conn) readSASLData(want int32) ([]byte, error) {
-	typ, payload, err := c.reader.ReadMessage()
-	if err != nil {
-		return nil, fmt.Errorf("kingbase: read SASL response: %w", err)
-	}
-	switch typ {
-	case wire.MsgAuthentication:
-	case wire.MsgNoticeResponse:
-		// A notice may legally arrive between authentication exchanges.
-		if err := c.dispatchNotice(payload); err != nil {
-			return nil, err
+	// Notices may legally arrive between authentication exchanges, so the loop
+	// keeps reading; it is bounded by the connect deadline armed by Connect.
+	for {
+		typ, payload, err := c.reader.ReadMessage()
+		if err != nil {
+			return nil, fmt.Errorf("kingbase: read SASL response: %w", err)
 		}
-		return c.readSASLData(want)
-	case wire.MsgErrorResponse:
-		return nil, serverError(payload)
-	default:
-		return nil, fmt.Errorf("kingbase: unexpected message %q during SASL authentication", typ)
+		switch typ {
+		case wire.MsgAuthentication:
+			request, err := wire.DecodeAuthentication(payload)
+			if err != nil {
+				return nil, fmt.Errorf("kingbase: malformed authentication request: %w", err)
+			}
+			if request.Code != want {
+				return nil, fmt.Errorf("kingbase: unexpected authentication request %d, want %d", request.Code, want)
+			}
+			return request.Data, nil
+		case wire.MsgNoticeResponse:
+			if err := c.dispatchNotice(payload); err != nil {
+				return nil, err
+			}
+		case wire.MsgErrorResponse:
+			return nil, serverError(payload)
+		default:
+			return nil, fmt.Errorf("kingbase: unexpected message %q during SASL authentication", typ)
+		}
 	}
-	request, err := wire.DecodeAuthentication(payload)
-	if err != nil {
-		return nil, fmt.Errorf("kingbase: malformed authentication request: %w", err)
-	}
-	if request.Code != want {
-		return nil, fmt.Errorf("kingbase: unexpected authentication request %d, want %d", request.Code, want)
-	}
-	return request.Data, nil
 }
 
 func (c *conn) writePassword(password string) error {
@@ -335,10 +383,10 @@ func checkStringLiteralMode(value string) error {
 // validateStartup rejects startup states the driver cannot honour instead of
 // silently corrupting data.
 func (c *conn) validateStartup() error {
-	if encoding, ok := c.params["client_encoding"]; ok && !isUTF8(encoding) {
+	if encoding, ok := c.parameter("client_encoding"); ok && !isUTF8(encoding) {
 		return fmt.Errorf("kingbase: server client_encoding %s is not supported (only UTF8)", boundedValue(encoding))
 	}
-	if literalMode, ok := c.params[stringLiteralParameter]; ok {
+	if literalMode, ok := c.parameter(stringLiteralParameter); ok {
 		if err := checkStringLiteralMode(literalMode); err != nil {
 			return err
 		}
@@ -381,5 +429,3 @@ func (c *conn) Close() error {
 	}
 	return nil
 }
-
-// startupParameters builds the startup packet parameters. Only implemented

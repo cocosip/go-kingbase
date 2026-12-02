@@ -132,6 +132,12 @@ func (c *conn) encodeParametersWithTypes(values []driver.Value, oids []uint32) (
 func (c *conn) encodeTextParameter(index int, value driver.Value, oids []uint32) ([]byte, int16, error) {
 	raw, ok := value.([]byte)
 	if !ok {
+		// A verified date target reads the text as a calendar date; sending a
+		// zone-qualified timestamp would let the server truncate in the session
+		// zone, which is a different day from the one the binary layout keeps.
+		if moment, isMoment := parameterMoment(value); isMoment && c.dateTarget(index, oids) {
+			return moment.AppendFormat(nil, dateLayouts[0]), 0, nil
+		}
 		data, err := encodeParameter(value)
 		return data, 0, err
 	}
@@ -153,6 +159,28 @@ func (c *conn) encodeTextParameter(index int, value driver.Value, oids []uint32)
 	// numeric target would misread them, but passing such bytes to it is the
 	// caller's error, and the text format could not carry them anyway.
 	return raw, 1, nil
+}
+
+// parameterMoment returns the instant a time-valued parameter carries, for the
+// drivers that wrap time.Time.
+func parameterMoment(value driver.Value) (time.Time, bool) {
+	switch typed := value.(type) {
+	case time.Time:
+		return typed, true
+	case DateTime1:
+		return time.Time(typed), true
+	}
+	return time.Time{}, false
+}
+
+// dateTarget reports whether the parameter's verified target is the calendar
+// date type.
+func (c *conn) dateTarget(index int, oids []uint32) bool {
+	if index >= len(oids) || oids[index] == 0 {
+		return false
+	}
+	schema, name, ok := c.codecName(oids[index])
+	return ok && schema == schemaPGCatalog && name == pgTypeDate
 }
 
 // bytesTextPrefix reports how a verified target parses a []byte argument's text

@@ -86,6 +86,12 @@ func tlsConfigForHost(cfg *Config, host string) (*tls.Config, error) {
 			tlsConfig.VerifyConnection = verifyChainOnly(roots)
 		}
 	case SSLVerifyCA:
+		if roots == nil {
+			// The system pool is a different trust anchor than the one the
+			// caller asked to verify against, so this is a configuration error
+			// rather than a quiet fallback.
+			return nil, fmt.Errorf("kingbase: sslmode verify-ca requires sslrootcert")
+		}
 		tlsConfig.InsecureSkipVerify = true
 		tlsConfig.VerifyConnection = verifyChainOnly(roots)
 	case SSLVerifyFull:
@@ -133,7 +139,8 @@ func verifyChainOnly(roots *x509.CertPool) func(tls.ConnectionState) error {
 
 // checkPrivateKeyPermissions rejects group- or other-accessible private keys
 // on POSIX platforms, where the file mode is meaningful. Windows ACLs are not
-// inferred from the mode and are handled separately.
+// checked: the standard library exposes no way to read them, so protecting the
+// key file is the operator's responsibility there.
 func checkPrivateKeyPermissions(path string) error {
 	if runtime.GOOS == "windows" {
 		return nil

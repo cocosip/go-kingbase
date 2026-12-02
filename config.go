@@ -306,6 +306,34 @@ func ParseConfig(dsn string) (*Config, error) {
 	return cfg, nil
 }
 
+// prepare applies the invariants every configuration must satisfy before a
+// connection is attempted: environment fallbacks, rejection of values that would
+// truncate or inject a startup parameter, and the same normalization and
+// validation the DSN path performs. NewConnector calls it for a programmatically
+// built Config, so that path cannot skip a check the parser enforces.
+func (c *Config) prepare() error {
+	explicit := make(map[paramKind]bool, 8)
+	if err := c.applyEnvironment(explicit); err != nil {
+		return err
+	}
+	for _, field := range []struct{ name, value string }{
+		{startupUser, c.User},
+		{startupDatabase, c.Database},
+		{"password", c.Password},
+		{"application_name", c.ApplicationName},
+		{"fallback_application_name", c.FallbackApplicationName},
+		{"options", c.Options},
+		{"search_path", c.SearchPath},
+	} {
+		// Startup parameters are NUL-terminated on the wire: a NUL would
+		// truncate the packet and could inject extra parameters.
+		if strings.IndexByte(field.value, 0) >= 0 {
+			return fmt.Errorf("kingbase: configuration parameter %q contains a NUL byte", field.name)
+		}
+	}
+	return c.validate(explicit)
+}
+
 // environmentPrefix marks the driver's fallback environment variables.
 const environmentPrefix = "KINGBASE_"
 
@@ -367,6 +395,12 @@ func (c *Config) applyEnvironment(explicit map[paramKind]bool) error {
 		}
 		if err := c.apply(kind, value); err != nil {
 			return fmt.Errorf("kingbase: %s: %w", names[kind], err)
+		}
+		// A value supplied by the environment is just as explicit as a DSN
+		// value: validation must see it, or a TLS downgrade would only be
+		// rejected when the same setting came from the DSN.
+		if explicit != nil {
+			explicit[kind] = true
 		}
 	}
 	return nil
@@ -638,9 +672,70 @@ func parseBoolParameter(name, value string) (bool, error) {
 	}
 }
 
+// trimHostBrackets removes the brackets of an IPv6 literal written in the URL
+// form, which the dialer would otherwise take as part of the address.
+func trimHostBrackets(host string) string {
+	if len(host) >= 2 && host[0] == '[' && host[len(host)-1] == ']' {
+		return host[1 : len(host)-1]
+	}
+	return host
+}
+
 func (c *Config) validate(explicit map[paramKind]bool) error {
+	if err := c.validateEnums(); err != nil {
+		return err
+	}
+	if err := c.validateHosts(explicit); err != nil {
+		return err
+	}
+	if c.Database == "" {
+		// An empty database name falls back to the user name. This is the
+		// libpq convention; explicit empties are meaningful for values such as
+		// password, options and application_name, not for the database.
+		c.Database = c.User
+	}
+	return nil
+}
+
+// validateEnums rejects a network, TLS policy, compatibility mode or port the
+// driver cannot honour instead of dialling with it.
+func (c *Config) validateEnums() error {
+	switch c.Network {
+	case "":
+		// A programmatically built configuration need not spell out the
+		// default network.
+		c.Network = networkTCP
+	case networkTCP, networkUnix:
+	default:
+		return fmt.Errorf("kingbase: unknown network %q (want tcp or unix)", c.Network)
+	}
+	if c.SSLMode < SSLDisable || c.SSLMode > SSLVerifyFull {
+		return fmt.Errorf("kingbase: invalid sslmode value %d", int(c.SSLMode))
+	}
+	if c.CompatibilityMode < ModeAuto || c.CompatibilityMode > ModeSQLServer {
+		return fmt.Errorf("kingbase: invalid compatibilityMode value %d", int(c.CompatibilityMode))
+	}
+	for _, port := range append([]int{c.Port}, c.Ports...) {
+		if port < 1 || port > 65535 {
+			return fmt.Errorf("kingbase: port %d is out of range", port)
+		}
+	}
+	return nil
+}
+
+// validateHosts normalizes the configured hosts and checks the TLS posture
+// against them, so an unsupported combination fails before dialling.
+func (c *Config) validateHosts(explicit map[paramKind]bool) error {
+	for i, host := range c.Hosts {
+		c.Hosts[i] = trimHostBrackets(host)
+	}
 	if c.Host != "" {
 		hosts := strings.Split(c.Host, ",")
+		for i := range hosts {
+			// A bracketed IPv6 literal is accepted in the key=value form as well
+			// as the URL form, so the dial address is never doubled.
+			hosts[i] = trimHostBrackets(hosts[i])
+		}
 		for _, host := range hosts {
 			if host == "" || strings.ContainsAny(host, " \t\r\n") {
 				return fmt.Errorf("kingbase: invalid host %q", host)
@@ -651,8 +746,8 @@ func (c *Config) validate(explicit map[paramKind]bool) error {
 		}
 		if len(hosts) > 1 {
 			c.Hosts = hosts
-			c.Host = hosts[0]
 		}
+		c.Host = hosts[0]
 	}
 	hostCount := len(c.Hosts)
 	if hostCount == 0 {
@@ -683,12 +778,6 @@ func (c *Config) validate(explicit map[paramKind]bool) error {
 			// Explicit TLS material must not be silently ignored.
 			return fmt.Errorf("kingbase: TLS material requires sslmode require, verify-ca or verify-full")
 		}
-	}
-	if c.Database == "" {
-		// An empty database name falls back to the user name. This is the
-		// libpq convention; explicit empties are meaningful for values such as
-		// password, options and application_name, not for the database.
-		c.Database = c.User
 	}
 	return nil
 }
@@ -747,7 +836,12 @@ func parseQuery(raw string) ([]parameter, error) {
 		if pair == "" {
 			continue
 		}
-		rawKey, rawValue, _ := strings.Cut(pair, "=")
+		rawKey, rawValue, hasValue := strings.Cut(pair, "=")
+		if !hasValue {
+			// A bare key would otherwise become an explicit empty value, which
+			// silently changes settings such as sslmode or password.
+			return nil, fmt.Errorf("kingbase: DSN query parameter %q has no value", pair)
+		}
 		key, err := url.QueryUnescape(rawKey)
 		if err != nil {
 			return nil, fmt.Errorf("kingbase: invalid DSN query parameter name %q: %w", rawKey, err)

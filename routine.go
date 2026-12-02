@@ -14,6 +14,9 @@ func (p modeProfile) rewriteRoutine(query string) string {
 	if trimmed == "" || hasRoutineVerb(trimmed) {
 		return query
 	}
+	if routineStatementWord(trimmed) {
+		return query
+	}
 	end, ok := p.procedurePath(trimmed)
 	if !ok || end != len(trimmed) {
 		return query
@@ -31,6 +34,29 @@ func hasRoutineVerb(query string) bool {
 		}
 	}
 	return false
+}
+
+// routineStatementWords are bare SQL statements that would otherwise parse as a
+// one-component procedure path. Rewriting one to EXEC would turn a transaction
+// or maintenance command into a call of a same-named procedure.
+var routineStatementWords = map[string]bool{
+	"ABORT": true, "ANALYZE": true, "BEGIN": true, "CHECKPOINT": true,
+	"CLOSE": true, "COMMIT": true, "DISCARD": true, "END": true,
+	"LISTEN": true, "NOTIFY": true, "PREPARE": true, "RELEASE": true,
+	"RESET": true, "ROLLBACK": true, "SAVEPOINT": true, "SET": true,
+	"SHOW": true, "START": true, "UNLISTEN": true, "VACUUM": true,
+}
+
+// routineStatementWord reports whether the whole statement is one bare keyword
+// from routineStatementWords. A quoted or dotted identifier is never one.
+func routineStatementWord(query string) bool {
+	if query == "" || !isIdentifierStart(query[0]) {
+		return false
+	}
+	if identifierEnd(query, 0) != len(query) {
+		return false
+	}
+	return routineStatementWords[strings.ToUpper(query)]
 }
 
 func isSpaceByte(char byte) bool {
