@@ -299,6 +299,32 @@ scoped to the released PG-wire target: a `defer` row is an explicit non-promise,
 - Domains resolve only through validated catalog links; ambiguous or unverified identities stay
   opaque.
 
+## Known gaps against the vendor Go SDK
+
+The parity walk of 2026-12-02 compared this driver with the sampled vendor SDK under
+`.source-code/` and with the four-mode deployment. Everything below is a deliberate difference or
+an unproven claim; none of it is silent. Behaviour that only a live run can settle stays marked
+unverified instead of being presented as supported.
+
+| Area | Vendor Go SDK | This driver |
+|---|---|---|
+| `:1` positional bind | rewrites it to `$n` in every mode | passes through as a native bind outside PG mode; in PG mode the statement fails before sending with `statement expects 0 arguments` |
+| `$name` named bind | rewrites it to `$n` | left to the server; the argument count then disagrees and the statement fails before sending |
+| mixed `?` + `$n`, `:` + `@name`, `sql.Named` on a positional statement | bound positionally | rejected before sending, by design |
+| SQLServer bare procedure with arguments | `Exec("proc", 1)` works | rejected before sending; `EXEC proc $1` works, and the argument-less bare name is still rewritten |
+| SQLServer `sql.Out` | sets OUT/INOUT flag bits in Parse | refused in SQLServer mode; the recorded "listener limitation" is **unverified**, because this driver never sends those flags |
+| `*ReturnStatus` | assigns the procedure return value | not implemented (deferred, see the migration ledger) |
+| listener lifecycle | reconnects, re-issues `LISTEN`, offers dynamic `Listen`/`Ping` | one connection, no resync; an overflow retires the listener with `ErrNotificationGap` and a new one must be constructed |
+| notice fields | full `*Error` (Detail, Hint, positions, Where) and a handler set at runtime | `Notice{Severity, Code, Message}`, handler fixed when the connector is built |
+| `RowsAffected` for a tag without a count | `0` | `-1`, the `database/sql` "not supported" value; verified: `SET` reports `-1` |
+| `Prepare` timing | lazy, a bad statement fails at first use | eager, a bad statement fails at `Prepare` |
+| prepared result format | binary for a fixed OID allowlist | binary only for a column whose binary layout the driver proves (F-709) |
+
+Three further differences are improvements over the vendor SDK and stay: `[]byte` values are
+refused in row-framed COPY instead of being hex-encoded into a text column, `driver.ErrBadConn` is
+never returned after a send (so `database/sql` cannot replay an executed statement), and
+`sql.Out.Dest` is validated instead of silently assigning nothing.
+
 ## Examples and tests
 
 The examples compile with the module and show the supported surface:
