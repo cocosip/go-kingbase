@@ -274,9 +274,9 @@ The binary parameter format is the target type's own receive payload, so a targe
 
 ### 7.4 Metadata
 
-- DatabaseTypeName is the uppercase actual catalog/backend type without length suffix, not a unified PG alias; preserve exact qualified identity privately. Unknown OID returns empty name.
+- DatabaseTypeName is the uppercase actual catalog/backend type without length suffix, not a unified PG alias; preserve exact qualified identity privately. Unknown OID returns empty name. The SQLServer-mode character families keep their sys spelling (`VARCHARBYTE`, `BPCHARBYTE`) rather than the PG alias.
 - Nullable is (true,true) for known nullable, (false,true) for known nonnullable, (false,false) for unknown. Base-table NOT NULL alone does not prove outer-join/expression nullability; PG RowDescription generally leaves it unknown.
-- Length/precision/scale report ok honestly. Length is a character count: only a character type with a declared length (varchar/char/bpchar from the typmod) reports `(n,true)`, while a fixed-width type reports unknown instead of its catalog byte width and an unbounded type reports unknown. MySQL field byte length is not automatically a character count; integer display width is not precision.
+- Length/precision/scale report ok honestly. Length is a character count: only a character type with a declared length (varchar/char/bpchar from the typmod, plus the SQLServer-mode nchar/nvarchar/varcharbyte/bpcharbyte sys family) reports `(n,true)`, while a fixed-width type reports unknown instead of its catalog byte width and an unbounded type (`nvarchar(max)`) reports unknown. MySQL field byte length is not automatically a character count; integer display width is not precision.
 - ScanType follows §7.1 consistently, independent of caller Scanner. A text-preserving special-value policy must be selected before decoding, not changed only on an exceptional row.
 
 ## 8. Placeholders and Stored Procedures

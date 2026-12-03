@@ -151,15 +151,31 @@ func (r *rows) ColumnTypeNullable(_ int) (bool, bool) {
 // (int8, bool, timestamptz, ...) and an unbounded type both report unknown. An
 // unbounded text/bytea reports unknown rather than math.MaxInt64 so a caller
 // that treats the flag as a limit never sees a fabricated one.
+//
+// The SQLServer compatibility mode resolves varchar/char/nvarchar/nchar to
+// sys-schema catalog entries (varcharbyte, bpcharbyte, nvarchar, nchar), so both
+// catalog namespaces carry the length+4 typmod convention.
+//
+// That mode encodes nvarchar(max)/varchar(max) as a sentinel typmod rather than
+// -1, and stores the same sentinel for the literal width 536870908. It is far
+// above every declarable width (4000 there), so it must stay unknown.
+const unboundedCharacterTypmod = 0x20000000
+
 func (r *rows) ColumnTypeLength(index int) (int64, bool) {
 	column := r.columns[index]
 	info, known := r.conn.typeMetadata(column.TypeOID)
-	if !known || info.kind != 'b' || info.schema != schemaPGCatalog {
+	if !known || info.kind != 'b' || column.TypeMod < 4 || column.TypeMod >= unboundedCharacterTypmod {
 		return 0, false
 	}
-	switch info.name {
-	case pgTypeVarchar, pgTypeBpchar, pgTypeChar:
-		if column.TypeMod >= 4 {
+	switch info.schema {
+	case schemaPGCatalog:
+		switch info.name {
+		case pgTypeVarchar, pgTypeBpchar, pgTypeChar:
+			return int64(column.TypeMod - 4), true
+		}
+	case schemaSys:
+		switch info.name {
+		case "nchar", "nvarchar", "varcharbyte", "bpcharbyte":
 			return int64(column.TypeMod - 4), true
 		}
 	}

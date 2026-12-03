@@ -72,7 +72,7 @@ DSN parsing, bounded PG-wire framing, a scripted offline peer, the startup excha
 | F-305 | Binary parameters/results and text option | P1 | both | Verified type/format only; disable_prepared_binary_result parity; no unconditional bytea target. A text-format `[]byte` is spelled by its verified target (`\x<hex>` for bytea/blob, `0x<hex>` for the variable-length sys binary/varbinary, raw text otherwise) and falls back to the binary parameter format when no target is known and the bytes are not text-safe (UTF-8 without a NUL byte or a backslash) | done | done | accepted |
 | F-306 | Timezone and temporal meaning | P0 | both | Date/wall time distinct from instants; session zone/DST/precision; no implicit shift. Non-PG datetime text and binary are the same plain wall clock (smalldatetime binary stays opaque), PG date/timestamp/timestamptz keep their verified layouts, and a zone-less timestamptz text resolves through the startup-reported session TimeZone with no UTC assumption | done | done | accepted |
 | F-307 | Actual uppercase DatabaseTypeName | P1 | both | Backend/catalog name without length; no unified PG relabel; absent OID empty | done | done | accepted |
-| F-308 | Honest column metadata | P1 | both | Nullable known/unknown ok flags; outer joins/expressions; real ScanType, character lengths for character types only and precision | done | done | accepted |
+| F-308 | Honest column metadata | P1 | both | Nullable known/unknown ok flags; outer joins/expressions; real ScanType, character lengths for character types only (pg_catalog and the SQLServer-mode sys character families) and precision | done | done | accepted |
 | F-309 | YEAR standard value | P1 | both | int64 for validated live forms; malformed/truncated/overflow input rejected by the server domain; MySQL-mode live YYYY/YYYY-MM-DD forms pass through the validated int4 domain link | done | done | accepted |
 | F-310 | Numeric/temporal conversion boundaries | P0 | both | Full uint64/decimal/NaN/infinity/zero/BC/precision/negative-time/DST/locale cases; no truncation. MySQL uint4 checks the 32-bit bound and uint8 stays exact text up to 2^64-1 | done | done | accepted |
 
@@ -280,7 +280,7 @@ records each environment-blocked proof.
 | F-301, F-306, F-310 | `TestLiveBoundaryValues`, `TestLiveTimezoneAndDST`, `TestLiveEvidenceMatrix` boundary map | boundary map all four; the two focused probes on pg |
 | F-302, F-303, F-305, F-309 | `TestLiveModeTypeCodecs`, `TestLiveBinaryParameters` | all four |
 | F-304 | `TestLiveArraysAndBinaryPrepared` | pg/oracle/mysql; the SQLServer listener rejects the PG `ARRAY[]` literal (recorded) |
-| F-308 | `TestLiveColumnMetadata` | all four |
+| F-308 | `TestLiveColumnMetadata`, `TestLiveSQLServerColumnTypeLength` (DDL-created sys character columns; added 2026-12-03, awaiting its first live run) | all four; the DDL probe is sqlserver |
 | F-401, F-403, F-404, F-408 | `TestLiveSmoke`, `TestLiveTransactionPreparedAndNamed`, `TestLiveNumInputSQLServer`, `TestLiveModePlaceholderAndQuoting`, `TestLiveManyParameters` (200 explicit binds), `TestLiveUnicodeIdentifiers` (multibyte quoted identifier and value) | all four |
 | F-405 | `TestLiveBinaryParameters`, `TestLiveByteaTextParameter` (bytea/blob/varbinary payloads without a cast) | all four |
 | F-406 | `TestLiveMultipleResultSets` | all four |

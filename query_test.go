@@ -1404,3 +1404,61 @@ func TestColumnTypeLengthReportsCharactersOnly(t *testing.T) {
 	}
 	_ = physical.Close()
 }
+
+// TestColumnTypeLengthReportsSysModeCharacters pins the SQLServer-mode
+// character families that DDL creates: varchar(n), char(n), nvarchar(n) and
+// nchar(n) resolve to sys-schema catalog entries, so their typmod length must
+// be reported from the sys branch instead of being skipped as non-pg_catalog.
+func TestColumnTypeLengthReportsSysModeCharacters(t *testing.T) {
+	const (
+		nvarcharOID = uint32(75101)
+		varcharOID  = uint32(75102)
+		bpcharOID   = uint32(75103)
+		ncharOID    = uint32(75104)
+	)
+	extra := [][][]byte{
+		userCatalogRow(nvarcharOID, schemaSys, "nvarchar", 'b', -1, 0),
+		userCatalogRow(varcharOID, schemaSys, "varcharbyte", 'b', -1, 0),
+		userCatalogRow(bpcharOID, schemaSys, "bpcharbyte", 'b', -1, 0),
+		userCatalogRow(ncharOID, schemaSys, "nchar", 'b', -1, 0),
+	}
+	columns := []wire.ColumnDescription{
+		{Name: "nvc", TypeOID: nvarcharOID, TypeLen: -1, TypeMod: 64, Format: 0},
+		{Name: "vc", TypeOID: varcharOID, TypeLen: -1, TypeMod: 124, Format: 0},
+		{Name: "ch", TypeOID: bpcharOID, TypeLen: -1, TypeMod: 14, Format: 0},
+		{Name: "nch", TypeOID: ncharOID, TypeLen: -1, TypeMod: 14, Format: 0},
+		{Name: "nvc_max", TypeOID: nvarcharOID, TypeLen: -1, TypeMod: 0x20000000, Format: 0},
+		{Name: "num", TypeOID: 1700, TypeLen: -1, TypeMod: int32(30<<16|10) + 4, Format: 0},
+	}
+	connection := serveModeTypeResult(t, ModeSQLServer, extra, columns, nil)
+	result, err := connection.QueryContext(context.Background(), "SELECT 1", nil)
+	if err != nil {
+		t.Fatalf("QueryContext: %v", err)
+	}
+	lengths := result.(driver.RowsColumnTypeLength)
+	cases := []struct {
+		name  string
+		index int
+		want  int64
+		known bool
+	}{
+		{"nvarchar(60)", 0, 60, true},
+		{"varchar(120)", 1, 120, true},
+		{"char(10)", 2, 10, true},
+		{"nchar(10)", 3, 10, true},
+		{"nvarchar(max)", 4, 0, false},
+		{"numeric(30,10)", 5, 0, false},
+	}
+	for _, testCase := range cases {
+		length, ok := lengths.ColumnTypeLength(testCase.index)
+		if length != testCase.want || ok != testCase.known {
+			t.Errorf("%s length = %d, %v, want %d, %v", testCase.name, length, ok, testCase.want, testCase.known)
+		}
+	}
+	if name := result.(driver.RowsColumnTypeDatabaseTypeName).ColumnTypeDatabaseTypeName(1); name != "VARCHARBYTE" {
+		t.Errorf("varchar DatabaseTypeName = %q, want the actual sys name VARCHARBYTE", name)
+	}
+	if err := result.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}

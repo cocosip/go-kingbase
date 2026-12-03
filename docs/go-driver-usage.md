@@ -143,10 +143,15 @@ keeps its raw text spelling. A row-framed COPY import rejects a `[]byte` value i
 framing cannot tell a literal from a bytea escape, so `CopyInRaw` is the form for bytes the caller has
 already encoded.
 
-`sql.ColumnType.Length` reports a character count: a declared length for `varchar`/`char`, and
-`(0,false)` for fixed-width and unbounded types (never the catalog byte width). Reporting unknown
-for an unbounded `text`/`bytea` instead of `math.MaxInt64` is deliberate: a caller that treats
-`ok` as a limit never sees a fabricated one.
+`sql.ColumnType.Length` reports a character count: a declared length for `varchar`/`char` and, in
+SQLServer mode, for `nvarchar`/`nchar` and the sys-schema `varcharbyte`/`bpcharbyte` families those
+DDL types resolve to; `(0,false)` for fixed-width and unbounded types (never the catalog byte
+width). Reporting unknown for an unbounded `text`/`bytea`/`nvarchar(max)` instead of
+`math.MaxInt64` is deliberate: a caller that treats `ok` as a limit never sees a fabricated one.
+`ColumnTypeDatabaseTypeName` keeps the actual backend spelling rather than a PG alias, so a
+SQLServer-mode `varchar` column reports `VARCHARBYTE` and `char` reports `BPCHARBYTE`.
+`ColumnTypeNullable` is always `(true,false)`: RowDescription carries no nullability, so a schema
+tool that needs it must read `information_schema.columns` itself.
 
 A type-changing DDL on a live connection does not refresh that connection's snapshot; open a new
 physical connection when typed access must follow the change.

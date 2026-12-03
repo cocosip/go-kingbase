@@ -59,6 +59,54 @@ func TestLiveColumnMetadata(t *testing.T) {
 	}
 }
 
+// TestLiveSQLServerColumnTypeLength pins the character columns DDL creates in
+// SQLServer mode: their catalog identity lives in sys, so sql.ColumnType.Length
+// must still report the declared characters. The explicit pg_catalog cast in
+// TestLiveColumnMetadata never reached those identities.
+func TestLiveSQLServerColumnTypeLength(t *testing.T) {
+	_, conn, meta := liveDB(t)
+	if meta.Mode != kingbase.ModeSQLServer {
+		t.Skip("SQLServer-mode DDL character length probe")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	table := kingbase.QuoteIdentifier(fmt.Sprintf("live_char_len_%d", time.Now().UnixNano()))
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE `+table+
+		` (nvc nvarchar(60), vc varchar(120), ch char(10), nch nchar(10), wide nvarchar(max))`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cleanupCancel()
+		_, _ = conn.ExecContext(cleanupCtx, `DROP TABLE IF EXISTS `+table)
+	})
+	rows, err := conn.QueryContext(ctx, `SELECT nvc, vc, ch, nch, wide FROM `+table)
+	if err != nil {
+		t.Fatalf("QueryContext: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	columns, err := rows.ColumnTypes()
+	if err != nil {
+		t.Fatalf("ColumnTypes: %v", err)
+	}
+	want := []struct {
+		length int64
+		known  bool
+	}{
+		{60, true}, {120, true}, {10, true}, {10, true}, {0, false},
+	}
+	if len(columns) != len(want) {
+		t.Fatalf("columns = %d, want %d", len(columns), len(want))
+	}
+	for i, expected := range want {
+		length, ok := columns[i].Length()
+		if length != expected.length || ok != expected.known {
+			t.Errorf("%s (%s) length = %d/%t, want %d/%t", columns[i].Name(),
+				columns[i].DatabaseTypeName(), length, ok, expected.length, expected.known)
+		}
+	}
+}
+
 func TestLiveCatalogLifecycle(t *testing.T) {
 	_, conn, meta := liveDB(t)
 	if meta.Mode != kingbase.ModePG {
