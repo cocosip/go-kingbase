@@ -460,6 +460,8 @@ the contract points where a mechanical port would change meaning:
 | `EnableInfinityTs` | no global toggle: unsupported infinity/BC/zero temporal forms require explicit text retrieval (§7.2) |
 | `oid` subpackage and constants | not provided; use the qualified runtime catalog and typed binding |
 | `GetSchema`/DataAdapter, `TransactionScope`, an independent .NET-style pool | not Go requirements; `ConnectionMetadata` and explicit catalog queries replace portable schema discovery |
+| `ReturnStatus` and the routine conveniences | not provided; `sql.Out` is the supported OUT form and an unverified routine form fails before sending (§8.2) |
+| automatic routine OUT/refcursor creation | not implicit: `NewCursor` on the owning transaction is the shipped form and ownership never transfers (§8.2) |
 
 Comparison source is the sibling `kbconnector-dotnet` design, used as research evidence only.
 

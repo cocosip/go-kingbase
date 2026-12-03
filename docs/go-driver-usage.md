@@ -253,7 +253,7 @@ scoped to the released PG-wire target: a `defer` row is an explicit non-promise,
 | Official shape | Status | Go contract |
 |---|---|---|
 | `sql.Open("kingbase", dsn)` and blank import registration | keep | The driver name remains `kingbase`; the module registers it in `init`. |
-| `host`, `port`, `user`, `password`, `database` | keep | DSN, URL and environment forms normalize through `ParseConfig`; the conventional port is only a default. |
+| `host`, `port`, `user`, `password`, `dbname` | keep | DSN, URL and environment forms normalize through `ParseConfig`; the database key is `dbname` (the libpq and vendor spelling, not `database`), and the conventional port is only a default. |
 | `compatibility_mode` / `compatible_mode` / `mode` / `database_mode` | keep | Aliases declare client semantics only; verified server evidence wins and a conflict fails at connect. |
 | `wire_protocol` | keep | `pg` is the supported transport; `mysql` fails clearly until M5 ships. There is no auto value. |
 | `sslmode`, certificate paths | keep | `require`, `verify-ca`, `verify-full`, `disable`; missing trust material is an error, never a plaintext fallback. |
@@ -351,3 +351,8 @@ Examples do not add live evidence.
 - Not in this release: the native MySQL backend (`wire_protocol=mysql`), V8R6 evidence, GSS/SSPI
   channel binding, and TLS live evidence. Each is a recorded deferral with a revisit condition in
   the [development plan](go-driver-development.md).
+- The vendor conveniences the ledger marks `defer` (`*ReturnStatus`, the routine conveniences and
+  automatic routine OUT cursor creation) have no counterpart here, so code that uses them does not
+  compile instead of misbehaving. Branches inside shipped features that still lack a named test are
+  listed as test gaps in the [development plan](go-driver-development.md#83-known-test-gaps-2026-12-03);
+  a test gap is not a deferral and does not change a documented contract.

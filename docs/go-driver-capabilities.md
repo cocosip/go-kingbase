@@ -1,7 +1,7 @@
 # KingbaseES Go Driver — Capability Matrix
 
 > Status: initial PG-wire scope implemented and tested offline; one operator four-mode deployment is **accepted (scope-limited)**; the exact build and driver revision of that run live in the acceptance artifacts, not in this matrix; live TLS acceptance is deferred by operator decision (O8)
-> Date: 2026-11-25 (TLS deferral recorded 2026-11-26)
+> Date: 2026-12-03 (feature rows and the test-gap pointer refreshed; TLS deferral recorded 2026-11-26)
 > Companion documents: [Usage and Configuration](go-driver-usage.md) · [Architecture Design](go-driver-architecture-design.md) · [Development Plan and Progress](go-driver-development.md)
 
 ## Reading Guide
@@ -149,7 +149,7 @@ DSN parsing, bounded PG-wire framing, a scripted offline peer, the startup excha
 
 | ID | Capability | Priority | Verification | Notes | Impl | Offline | Live |
 |---|---|---|---|---|---|---|---|
-| F-1101 | Unit/contract suite | P0 | offline | Coverage target at least 70 percent plus named risk tests; percentage alone is not acceptance | done | done | n/a |
+| F-1101 | Unit/contract suite | P0 | offline | Coverage target at least 70 percent plus named risk tests; percentage alone is not acceptance. The branches measured without a named case are recorded as test gaps in [plan section 8.3](go-driver-development.md#83-known-test-gaps-2026-12-03), not as acceptance claims | done | done | n/a |
 | F-1102 | Fake-server/failure suite | P0 | offline | Fragmentation, sizes/counts/EOF, auth faults, async rows, trailing errors, reset/cancel/retry races | done | done | n/a |
 | F-1103 | Scoped real-server profile matrix | P0 | live | V9 profiles first; exact accepted edition/release/mode/wire; unavailable profile pending, V8 later | done | done | accepted |
 | F-1104 | Concurrency tests | P0 | both | multiple modes interleaved + `-race` | done | done | accepted |
@@ -208,6 +208,7 @@ The [V1–V19 evidence ledger](go-driver-development.md#5-live-verification) rec
 - GSS/SSPI channel binding (F-806) and the native MySQL backend (M5) stay outside the initial PG release. LISTEN/NOTIFY, keepalive, multi-host, environment fallback and the opt-in benchmark are P2 features that ship with the Live states their section 17 records list, and none of them blocks the release.
 - Compression, LOCAL INFILE, multi-statement execution, unverified long-data streaming and control-query cancellation are not enabled on native MySQL.
 - A separate EF provider is future work, not a Go driver acceptance requirement. No ADO.NET-specific APIs are mechanically copied.
+- Test gaps inside shipped features are not deferrals and not live-proof gaps: they are recorded with their reason in the [development plan section 8.3](go-driver-development.md#83-known-test-gaps-2026-12-03).
 
 ## 15. Delivery Milestones
 
