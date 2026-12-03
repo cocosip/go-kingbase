@@ -280,7 +280,7 @@ records each environment-blocked proof.
 | F-301, F-306, F-310 | `TestLiveBoundaryValues`, `TestLiveTimezoneAndDST`, `TestLiveEvidenceMatrix` boundary map | boundary map all four; the two focused probes on pg |
 | F-302, F-303, F-305, F-309 | `TestLiveModeTypeCodecs`, `TestLiveBinaryParameters` | all four |
 | F-304 | `TestLiveArraysAndBinaryPrepared` | pg/oracle/mysql; the SQLServer listener rejects the PG `ARRAY[]` literal (recorded) |
-| F-308 | `TestLiveColumnMetadata`, `TestLiveSQLServerColumnTypeLength` (DDL-created sys character columns; added 2026-12-03, awaiting its first live run) | all four; the DDL probe is sqlserver |
+| F-308 | `TestLiveColumnMetadata`, `TestLiveSQLServerColumnTypeLength` (DDL-created sys character columns; passed in sqlserver mode on 2026-12-03) | all four; the DDL probe is sqlserver |
 | F-401, F-403, F-404, F-408 | `TestLiveSmoke`, `TestLiveTransactionPreparedAndNamed`, `TestLiveNumInputSQLServer`, `TestLiveModePlaceholderAndQuoting`, `TestLiveManyParameters` (200 explicit binds), `TestLiveUnicodeIdentifiers` (multibyte quoted identifier and value) | all four |
 | F-405 | `TestLiveBinaryParameters`, `TestLiveByteaTextParameter` (bytea/blob/varbinary payloads without a cast) | all four |
 | F-406 | `TestLiveMultipleResultSets` | all four |
