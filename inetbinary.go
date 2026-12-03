@@ -2,7 +2,7 @@ package kingbase
 
 import (
 	"database/sql/driver"
-	"net"
+	"net/netip"
 	"strconv"
 )
 
@@ -41,7 +41,19 @@ func inetBinaryValue(name string, data []byte) (string, bool) {
 	if addressLen != maxBits/8 || int(bits) > maxBits {
 		return "", false
 	}
-	address := net.IP(data[4:]).String()
+	// The family decides the spelling: a 16-byte IPv6 value keeps its IPv6 text
+	// form even when it is IPv4-mapped, which net.IP.String would collapse to a
+	// bare dotted quad and make ambiguous with the IPv4 family.
+	var address string
+	if family == inetFamilyIPv6 {
+		var raw [16]byte
+		copy(raw[:], data[4:])
+		address = netip.AddrFrom16(raw).String()
+	} else {
+		var raw [4]byte
+		copy(raw[:], data[4:])
+		address = netip.AddrFrom4(raw).String()
+	}
 	if name == pgTypeCidr || isCIDR || int(bits) != maxBits {
 		return address + "/" + strconv.Itoa(int(bits)), true
 	}

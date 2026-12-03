@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"strconv"
 )
 
 const errTruncated = "wire: truncated %s"
@@ -130,11 +131,38 @@ func EncodeQuery(sql string) []byte {
 	return AppendString(nil, sql)
 }
 
+// boundedCount caps a declared element count by the number of elements the
+// payload could possibly hold. A decoder preallocates from an announced count,
+// so an attacker-supplied two-byte message must not turn into a large
+// allocation; the loop still validates every element.
+func boundedCount(declared, payloadLen, minElementSize int) int {
+	if declared <= 0 {
+		return 0
+	}
+	affordable := payloadLen / minElementSize
+	if declared > affordable {
+		return affordable
+	}
+	return declared
+}
+
+// shortCount converts a slice length to the int16 the protocol uses, panicking
+// on a list that cannot be represented. Every encoder here is reached only after
+// the driver has bounded the batch, so an overflow is a programming error rather
+// than a peer input; truncating it silently would send a shorter list than the
+// caller supplied.
+func shortCount(length int) int16 {
+	if length < 0 || length > MaxShortCount {
+		panic("wire: list length " + strconv.Itoa(length) + " does not fit a protocol int16")
+	}
+	return int16(length)
+}
+
 // EncodeParse returns a Parse payload.
 func EncodeParse(name, sql string, paramOIDs []uint32) []byte {
 	payload := AppendString(nil, name)
 	payload = AppendString(payload, sql)
-	payload = AppendInt16(payload, int16(len(paramOIDs)))
+	payload = AppendInt16(payload, shortCount(len(paramOIDs)))
 	for _, oid := range paramOIDs {
 		payload = AppendInt32(payload, int32(oid))
 	}
@@ -145,11 +173,11 @@ func EncodeParse(name, sql string, paramOIDs []uint32) []byte {
 func EncodeBind(portal, statement string, paramFormats []int16, params [][]byte, resultFormats []int16) []byte {
 	payload := AppendString(nil, portal)
 	payload = AppendString(payload, statement)
-	payload = AppendInt16(payload, int16(len(paramFormats)))
+	payload = AppendInt16(payload, shortCount(len(paramFormats)))
 	for _, format := range paramFormats {
 		payload = AppendInt16(payload, format)
 	}
-	payload = AppendInt16(payload, int16(len(params)))
+	payload = AppendInt16(payload, shortCount(len(params)))
 	for _, param := range params {
 		if param == nil {
 			payload = AppendInt32(payload, -1)
@@ -158,7 +186,7 @@ func EncodeBind(portal, statement string, paramFormats []int16, params [][]byte,
 		payload = AppendInt32(payload, int32(len(param)))
 		payload = append(payload, param...)
 	}
-	payload = AppendInt16(payload, int16(len(resultFormats)))
+	payload = AppendInt16(payload, shortCount(len(resultFormats)))
 	for _, format := range resultFormats {
 		payload = AppendInt16(payload, format)
 	}
@@ -315,7 +343,10 @@ func DecodeRowDescription(payload []byte) ([]ColumnDescription, error) {
 	if count < 0 {
 		return nil, fmt.Errorf("wire: negative field count %d", count)
 	}
-	columns := make([]ColumnDescription, 0, count)
+	// A count is only as trustworthy as the payload behind it: a two-byte
+	// message can announce 32767 fields, so the preallocation is bounded by what
+	// the remaining bytes could actually hold.
+	columns := make([]ColumnDescription, 0, boundedCount(int(count), len(payload), 19))
 	for i := 0; i < int(count); i++ {
 		var col ColumnDescription
 		if col.Name, err = d.cstring(); err != nil {
@@ -339,6 +370,11 @@ func DecodeRowDescription(payload []byte) ([]ColumnDescription, error) {
 		if col.Format, err = d.int16(); err != nil {
 			return nil, err
 		}
+		if col.Format != 0 && col.Format != 1 {
+			// Only text and binary are defined; any other value would be read as
+			// text by the codec while the server meant something else.
+			return nil, fmt.Errorf("wire: unknown result column format %d", col.Format)
+		}
 		columns = append(columns, col)
 	}
 	return columns, d.end()
@@ -354,7 +390,7 @@ func DecodeDataRow(payload []byte) ([]DataColumn, error) {
 	if count < 0 {
 		return nil, fmt.Errorf("wire: negative column count %d", count)
 	}
-	columns := make([]DataColumn, 0, count)
+	columns := make([]DataColumn, 0, boundedCount(int(count), len(payload), 5))
 	for i := 0; i < int(count); i++ {
 		length, err := d.int32()
 		if err != nil {
@@ -409,7 +445,7 @@ func DecodeCopyInResponse(payload []byte) (CopyInResponse, error) {
 	if count < 0 {
 		return CopyInResponse{}, fmt.Errorf("wire: negative copy column count %d", count)
 	}
-	resp := CopyInResponse{Format: format, ColumnFormats: make([]int16, 0, count)}
+	resp := CopyInResponse{Format: format, ColumnFormats: make([]int16, 0, boundedCount(int(count), len(payload), 2))}
 	for i := 0; i < int(count); i++ {
 		columnFormat, err := d.int16()
 		if err != nil {
@@ -625,13 +661,13 @@ func DecodeParameterDescription(payload []byte) ([]uint32, error) {
 	if count < 0 {
 		return nil, fmt.Errorf("wire: malformed %s count %d", "ParameterDescription", count)
 	}
-	oids := make([]uint32, count)
-	for i := range oids {
+	oids := make([]uint32, 0, boundedCount(int(count), len(payload), 4))
+	for i := 0; i < int(count); i++ {
 		oid, err := d.uint32()
 		if err != nil {
 			return nil, err
 		}
-		oids[i] = oid
+		oids = append(oids, oid)
 	}
 	return oids, d.end()
 }
@@ -674,7 +710,7 @@ func DecodeParse(payload []byte) (name, sql string, paramOIDs []uint32, err erro
 	if count < 0 {
 		return "", "", nil, fmt.Errorf("wire: negative parameter count %d", count)
 	}
-	paramOIDs = make([]uint32, 0, count)
+	paramOIDs = make([]uint32, 0, boundedCount(int(count), len(payload), 4))
 	for i := 0; i < int(count); i++ {
 		oid, err := d.uint32()
 		if err != nil {
@@ -704,7 +740,7 @@ func DecodeBind(payload []byte) (portal, statement string, paramFormats []int16,
 	if count < 0 {
 		return "", "", nil, nil, nil, fmt.Errorf("wire: negative parameter count %d", count)
 	}
-	params = make([][]byte, 0, count)
+	params = make([][]byte, 0, boundedCount(int(count), len(payload), 4))
 	for i := 0; i < int(count); i++ {
 		length, err := d.int32()
 		if err != nil {
@@ -836,7 +872,7 @@ func (d *decoder) int16Slice() ([]int16, error) {
 	if count < 0 {
 		return nil, fmt.Errorf("wire: negative format count %d", count)
 	}
-	formats := make([]int16, 0, count)
+	formats := make([]int16, 0, boundedCount(int(count), len(d.data), 2))
 	for i := 0; i < int(count); i++ {
 		format, err := d.int16()
 		if err != nil {

@@ -153,7 +153,7 @@ func TestBinaryValueCodecs(t *testing.T) {
 		{typ: "jsonb", data: append([]byte{1}, []byte(testJSONBody)...), want: testJSONBody, exists: true},
 		{typ: "date", data: encodeInt4(0), want: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC), exists: true},
 		{
-			typ:    "timestamptz",
+			typ:    pgTypeTimestamptz,
 			data:   encodeInt8(timestamp.Sub(pgEpoch).Microseconds()),
 			want:   timestamp,
 			exists: true,
@@ -388,6 +388,36 @@ func TestBinaryTimestampParameterUsesWallClock(t *testing.T) {
 		t.Fatalf("statement.Close: %v", err)
 	}
 	_ = physical.Close()
+}
+
+// TestBinaryTimestampParameterRejectsOverflow proves an instant outside the
+// int64 microsecond range fails before anything is sent instead of being encoded
+// as a far-off timestamp by a silent UnixMicro wrap.
+func TestBinaryTimestampParameterRejectsOverflow(t *testing.T) {
+	for _, testCase := range []struct {
+		name string
+		oid  uint32
+	}{
+		{"timestamp", 1114},
+		{pgTypeTimestamptz, 1184},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			physical, statement := binaryBindParameters(t, testCase.oid, nil)
+			moment := time.Date(300000, 1, 1, 0, 0, 0, 0, time.UTC)
+			_, err := statement.ExecContext(context.Background(),
+				[]driver.NamedValue{{Ordinal: 1, Value: moment}})
+			if err == nil || !strings.Contains(err.Error(), "overflows timestamp") {
+				t.Fatalf("error = %v, want a timestamp overflow error", err)
+			}
+			if physical.netConn == nil {
+				t.Error("the overflow retired the connection before sending")
+			}
+			if err := statement.Close(); err != nil {
+				t.Fatalf("statement.Close: %v", err)
+			}
+			_ = physical.Close()
+		})
+	}
 }
 
 // TestBinaryDateParameterUsesWallClock proves a date parameter keeps the

@@ -59,6 +59,12 @@ const (
 	pgTypeMacaddr8   = "macaddr8"
 	pgTypeUnknown    = "unknown"
 
+	// textTrue and textFalse are the PostgreSQL text boolean spellings the
+	// driver accepts on input, so the parser, the array encoder and the copy
+	// option reader agree on one literal.
+	textTrue  = "true"
+	textFalse = "false"
+
 	// modeTypeDatetime is the mode-specific datetime whose binary payload is a
 	// plain wall-clock stamp.
 	modeTypeDatetime = "datetime"
@@ -436,7 +442,7 @@ func scanType(mode CompatibilityMode, schema, name string, format int16) reflect
 
 func parseBool(value string) bool {
 	switch value {
-	case "t", "true", "y", "yes", "1":
+	case "t", textTrue, "y", "yes", "1":
 		return true
 	default:
 		return false

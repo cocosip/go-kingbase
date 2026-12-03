@@ -314,15 +314,12 @@ func (r *rows) finishResultSet() error {
 			r.pendingColumns = columns
 			return io.EOF
 		case wire.MsgCommandComplete, wire.MsgEmptyQueryResponse:
-			if r.resultSets >= maxResultSets {
-				r.fail()
-				return uncertain(fmt.Errorf("kingbase: response has more than %d result sets", maxResultSets))
-			}
-			// A statement without columns: another set follows without a
-			// description of its own.
-			r.pending = true
-			r.pendingColumns = nil
-			return io.EOF
+			// A statement that returns no columns (UPDATE, SET, DDL) is not a
+			// result set: reporting it as one would announce a 0-column set and
+			// leave the next statement's RowDescription reading as an
+			// unexpected message. Keep reading to the next description or the
+			// end of the response.
+			continue
 		case wire.MsgReadyForQuery:
 			r.ready = true
 			if err := r.conn.setTxStatus(payload); err != nil {

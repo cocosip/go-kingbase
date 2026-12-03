@@ -63,6 +63,9 @@ func newConnector(cfg *Config) *Connector {
 // public path for a programmatically built Config, for example one carrying a
 // Config.NoticeHandler, which a DSN cannot express. The configuration is
 // deep-copied here, so later changes to cfg do not affect opened connections.
+// The documented defaults, the KINGBASE_* environment fallback and every
+// validation the DSN parser applies are applied here too, so a hand-built
+// configuration cannot reach the wire with an unchecked value.
 func NewConnector(cfg *Config) (*Connector, error) {
 	if cfg == nil {
 		return nil, errors.New("kingbase: NewConnector requires a configuration")
@@ -267,9 +270,9 @@ func (c *conn) checkTargetSession(ctx context.Context) error {
 // unrecognized value fails closed instead of guessing a session kind.
 func parseReadOnlyReport(value string) (bool, error) {
 	switch strings.ToLower(value) {
-	case "on", "true", "1", "yes":
+	case "on", textTrue, "1", "yes":
 		return true, nil
-	case "off", "false", "0", "no":
+	case "off", textFalse, "0", "no":
 		return false, nil
 	default:
 		return false, fmt.Errorf("kingbase: unexpected transaction_read_only value %s", boundedValue(value))
@@ -304,10 +307,16 @@ func withConnectTimeout(ctx context.Context, timeout time.Duration) (context.Con
 }
 
 // keepAliveInterval maps the configured keepalive policy onto net.Dialer,
-// where a negative value disables keepalives and zero keeps the OS default.
+// where a negative value disables keepalives. The documented meaning of
+// "keepalives on" with no idle is the operating system default, and the dialer
+// only honours that for a negative value, so an unset idle must not pass zero
+// and turn into Go's own 15-second probe interval.
 func (c *Config) keepAliveInterval() time.Duration {
 	if !c.KeepAlives {
 		return -1
+	}
+	if c.KeepAlivesIdle == 0 {
+		return netDialerDefaultKeepAlive
 	}
 	return c.KeepAlivesIdle
 }

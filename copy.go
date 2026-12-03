@@ -298,42 +298,50 @@ func copyInIsRaw(query string) (bool, error) {
 	return explicit, err
 }
 
-// copyFormatOption reads the format named after the STDIN source. The value may
-// be a bare word (WITH (FORMAT csv)) or a single-quoted string (WITH (FORMAT
-// 'csv')), and the legacy COPY ... FROM STDIN CSV form omits the option name.
+// copyFormatOption reads the format named by the statement's options. The value
+// may be a bare word (WITH (FORMAT csv)), a single-quoted string (FORMAT 'csv')
+// or an E-string (FORMAT E'csv'), and the legacy COPY ... FROM STDIN CSV form
+// omits the option name.
+//
+// Only the clause after the FROM STDIN source is scanned: the source keyword is
+// the last word that can end the target clause, so a relation or column list
+// that happens to contain the word "stdin" cannot start the option scan. The
+// whole statement is walked in order so that scan starts at the real source.
 func copyFormatOption(query string) (copyFormat, bool, error) {
-	afterSource := false
+	start, ok := copyOptionStart(query)
+	if !ok {
+		return copyFormatText, false, nil
+	}
 	pendingFormat := false
-	for i := 0; i < len(query); {
+	for i := start; i < len(query); {
 		c := query[i]
 		switch {
 		case c == '-' && i+1 < len(query) && query[i+1] == '-':
 			if end := strings.IndexByte(query[i:], '\n'); end >= 0 {
 				i += end + 1
 			} else {
-				return copyFormatText, false, nil
+				i = len(query)
 			}
 		case c == '/' && i+1 < len(query) && query[i+1] == '*':
 			i = skipBlockComment(query, i)
-		case c == '\'':
-			end := skipQuoted(query, i, false)
-			value := query[i+1 : max(i+1, end-1)]
-			if afterSource && pendingFormat {
-				format, err := parseCopyFormat(value)
-				return format, err == nil, err
+		case c == '\'' || c == '"' || (c == 'E' || c == 'e') && i+1 < len(query) && query[i+1] == '\'':
+			open := i
+			backslashEscapes := false
+			if c == 'E' || c == 'e' {
+				open = i + 1
+				backslashEscapes = true
 			}
-			pendingFormat = false
-			i = end
-		case c == '"':
-			end := skipQuoted(query, i, false)
-			if afterSource && pendingFormat {
+			end := skipQuoted(query, open, backslashEscapes)
+			value := query[open+1 : max(open+1, end-1)]
+			if c == '"' {
 				// FORMAT also accepts a quoted identifier, which is how a
 				// reserved word would be spelled.
-				value := strings.ReplaceAll(query[i+1:max(i+1, end-1)], `""`, `"`)
+				value = strings.ReplaceAll(value, `""`, `"`)
+			}
+			if pendingFormat {
 				format, err := parseCopyFormat(value)
 				return format, err == nil, err
 			}
-			pendingFormat = false
 			i = end
 		case c == '$':
 			if end, ok := dollarQuoteAt(query, i); ok {
@@ -345,14 +353,6 @@ func copyFormatOption(query string) (copyFormat, bool, error) {
 			end := identifierEnd(query, i)
 			word := strings.ToLower(query[i:end])
 			i = end
-			if word == "stdin" {
-				afterSource = true
-				continue
-			}
-			if !afterSource {
-				// The target relation and its column list precede the source.
-				continue
-			}
 			if pendingFormat {
 				format, err := parseCopyFormat(word)
 				return format, err == nil, err
@@ -377,6 +377,72 @@ func copyFormatOption(query string) (copyFormat, bool, error) {
 	return copyFormatText, false, nil
 }
 
+// copyOptionStart returns the index just past the STDIN source keyword, which is
+// where the option clause begins. It is the last "stdin" word at parenthesis
+// depth zero that follows the COPY direction keyword, so a relation, column or
+// option value named "stdin" cannot be mistaken for the source.
+func copyOptionStart(query string) (int, bool) {
+	var afterDirection bool
+	start := 0
+	found := false
+	walkSQLWords(query, func(word string, end int) {
+		switch {
+		case word == "from" || word == "to":
+			afterDirection = true
+		case afterDirection && word == "stdin":
+			start = end
+			found = true
+			afterDirection = false
+		}
+	})
+	return start, found
+}
+
+// walkSQLWords calls visit for every unquoted keyword at parenthesis depth zero,
+// with the index just past it.
+func walkSQLWords(query string, visit func(word string, end int)) {
+	depth := 0
+	for i := 0; i < len(query); {
+		c := query[i]
+		switch {
+		case c == '-' && i+1 < len(query) && query[i+1] == '-':
+			if end := strings.IndexByte(query[i:], '\n'); end >= 0 {
+				i += end + 1
+			} else {
+				i = len(query)
+			}
+		case c == '/' && i+1 < len(query) && query[i+1] == '*':
+			i = skipBlockComment(query, i)
+		case c == '\'' || c == '"':
+			i = skipQuoted(query, i, false)
+		case (c == 'E' || c == 'e') && i+1 < len(query) && query[i+1] == '\'':
+			i = skipQuoted(query, i+1, true)
+		case c == '$':
+			if end, ok := dollarQuoteAt(query, i); ok {
+				i = end
+			} else {
+				i++
+			}
+		case c == '(':
+			depth++
+			i++
+		case c == ')':
+			if depth > 0 {
+				depth--
+			}
+			i++
+		case isIdentifierStart(c):
+			end := identifierEnd(query, i)
+			if depth == 0 {
+				visit(strings.ToLower(query[i:end]), end)
+			}
+			i = end
+		default:
+			i++
+		}
+	}
+}
+
 // parseCopyFormat maps a COPY format name to its kind.
 func parseCopyFormat(value string) (copyFormat, error) {
 	switch strings.ToLower(value) {
@@ -389,6 +455,223 @@ func parseCopyFormat(value string) (copyFormat, error) {
 	default:
 		return copyFormatText, fmt.Errorf("kingbase: unsupported COPY format %s", boundedValue(value))
 	}
+}
+
+// copyTextFraming is the row framing a text COPY statement declares. The driver
+// frames rows itself, so it must use the statement's own DELIMITER, NULL marker
+// and HEADER setting: writing its defaults into a stream the server parses with
+// other options would import a NULL as the marker text, drop the first row as a
+// header, or collapse two columns into one.
+type copyTextFraming struct {
+	delimiter byte
+	null      string
+	header    bool
+}
+
+// defaultCopyFraming is what a COPY statement without options implies.
+var defaultCopyFraming = copyTextFraming{delimiter: '\t', null: `\N`}
+
+// copyTextFramingOption reads the framing options of a text COPY statement. Only
+// the option clause after the source is scanned. A statement whose options the
+// driver cannot reproduce in row framing fails before the statement is sent, so
+// a hand-written COPY never imports mis-framed data.
+func copyTextFramingOption(query string) (copyTextFraming, error) {
+	framing := defaultCopyFraming
+	start, ok := copyOptionStart(query)
+	if !ok {
+		return framing, nil
+	}
+	var err error
+	walkCopyOptions(query[start:], func(option, value string) bool {
+		if option == "" || value == "" {
+			return true
+		}
+		if applyErr := framing.apply(option, value); applyErr != nil {
+			err = applyErr
+			return false
+		}
+		return true
+	})
+	return framing, err
+}
+
+// walkCopyOptions calls visit for each `NAME value` pair in an option clause.
+// The clause is either the legacy bare list (COPY ... FROM STDIN CSV) or a
+// parenthesized option list, whose parentheses are not option names. Both option
+// spellings are accepted, a bare word and a quoted string, and an
+// option whose value is irrelevant to framing is still reported so the caller
+// can ignore it by name. visit returns false to stop the walk.
+func walkCopyOptions(clause string, visit func(option, value string) bool) {
+	option := ""
+	depth := 0
+	for i := 0; i < len(clause); {
+		c := clause[i]
+		if end, ok := copyCommentSpan(clause, i); ok {
+			i = end
+			continue
+		}
+		switch {
+		case c == '\'' || c == '"' || ((c == 'E' || c == 'e') && i+1 < len(clause) && clause[i+1] == '\''):
+			value, end, err := copyOptionValue(clause, i)
+			if err != nil || option == "" {
+				return
+			}
+			if !visit(option, value) {
+				return
+			}
+			option = ""
+			i = end
+		case c == '$':
+			if end, ok := dollarQuoteAt(clause, i); ok {
+				i = end
+			} else {
+				i++
+			}
+		case c == '(' || c == ')' || (c == ',' && depth > 0):
+			depth = copyClauseSeparator(c, depth)
+			option = ""
+			i++
+		case isIdentifierStart(c):
+			end := identifierEnd(clause, i)
+			word := strings.ToLower(clause[i:end])
+			i = end
+			if option == "" && copyOptionIntroducer(word) {
+				continue
+			}
+			if option == "" {
+				option = word
+				continue
+			}
+			if !visit(option, word) {
+				return
+			}
+			option = ""
+		default:
+			i++
+		}
+	}
+}
+
+// copyCommentSpan returns the end of a comment starting at i, if one does.
+// A line comment runs to the end of the clause, which ends the walk.
+func copyCommentSpan(clause string, i int) (int, bool) {
+	switch {
+	case clause[i] == '-' && i+1 < len(clause) && clause[i+1] == '-':
+		if end := strings.IndexByte(clause[i:], '\n'); end >= 0 {
+			return i + end + 1, true
+		}
+		return len(clause), true
+	case clause[i] == '/' && i+1 < len(clause) && clause[i+1] == '*':
+		return skipBlockComment(clause, i), true
+	}
+	return 0, false
+}
+
+// copyClauseSeparator updates the parenthesis depth and resets the pending option
+// name at a comma that separates parenthesized options.
+func copyClauseSeparator(c byte, depth int) int {
+	switch c {
+	case '(':
+		return depth + 1
+	case ')':
+		if depth > 0 {
+			return depth - 1
+		}
+	}
+	return depth
+}
+
+// copyOptionIntroducer reports a keyword that opens the option list rather than
+// naming an option.
+func copyOptionIntroducer(word string) bool {
+	return word == "with" || word == "ok"
+}
+
+// copyOptionValue reads the string value at i and returns it with the index just
+// past it. An E-string is unescaped; a quoted identifier keeps its doubled
+// quotes collapsed.
+func copyOptionValue(clause string, i int) (string, int, error) {
+	open := i
+	backslashEscapes := false
+	if clause[i] == 'E' || clause[i] == 'e' {
+		open = i + 1
+		backslashEscapes = true
+	}
+	end := skipQuoted(clause, open, backslashEscapes)
+	value := clause[open+1 : max(open+1, end-1)]
+	if backslashEscapes {
+		unescaped, err := unescapeCopyOption(value)
+		return unescaped, end, err
+	}
+	if clause[i] == '"' {
+		value = strings.ReplaceAll(value, `""`, `"`)
+	}
+	return value, end, nil
+}
+
+// apply records one framing option value.
+func (f *copyTextFraming) apply(option, value string) error {
+	switch option {
+	case "delimiter":
+		if len(value) != 1 {
+			return fmt.Errorf("kingbase: COPY DELIMITER %s is not a single character", boundedValue(value))
+		}
+		f.delimiter = value[0]
+	case "null":
+		if value == "" {
+			return errors.New("kingbase: COPY NULL option has an empty value")
+		}
+		f.null = value
+	case "header":
+		switch strings.ToLower(value) {
+		case textTrue, "on", "1":
+			f.header = true
+		case textFalse, "off", "0":
+			f.header = false
+		default:
+			// match/boolean forms the driver cannot reproduce as a header row.
+			return fmt.Errorf("kingbase: COPY HEADER %s is not supported for a row-framed import", boundedValue(value))
+		}
+	case "format":
+		// format is handled by copyFormatOption; the value is only a keyword.
+	case "encoding", "on_error", "freeze":
+		// Accepted by the server and irrelevant to where a field ends.
+	}
+	return nil
+}
+
+// unescapeCopyOption expands the backslash escapes of an E-string option value.
+func unescapeCopyOption(value string) (string, error) {
+	if strings.IndexByte(value, '\\') < 0 {
+		return value, nil
+	}
+	var out strings.Builder
+	out.Grow(len(value))
+	for i := 0; i < len(value); i++ {
+		if value[i] != '\\' {
+			out.WriteByte(value[i])
+			continue
+		}
+		if i+1 >= len(value) {
+			return "", errors.New("kingbase: trailing backslash in a COPY option value")
+		}
+		i++
+		switch value[i] {
+		case 'n':
+			out.WriteByte('\n')
+		case 'r':
+			out.WriteByte('\r')
+		case 't':
+			out.WriteByte('\t')
+		case 'b':
+			out.WriteByte('\b')
+		case 'f':
+			out.WriteByte('\f')
+		default:
+			out.WriteByte(value[i])
+		}
+	}
+	return out.String(), nil
 }
 
 // copyOutRows streams the payload of one COPY TO STDOUT response. Chunk
@@ -550,6 +833,16 @@ func (c *conn) prepareCopyIn(ctx context.Context, query string) (driver.Stmt, er
 		return nil, err
 	}
 	raw = raw && !typed
+	// A text COPY framed by the driver must reproduce the statement's own field
+	// separator, NULL marker and header setting; an option it cannot repeat
+	// fails here instead of importing mis-framed data.
+	framing := defaultCopyFraming
+	if !raw && !typed {
+		framing, err = copyTextFramingOption(query)
+		if err != nil {
+			return nil, err
+		}
+	}
 	// The statement is an ordinary command until the server starts the copy
 	// stream: it owns the wire, and the caller's deadline and cancellation bound
 	// the handshake instead of being cleared.
@@ -585,6 +878,7 @@ func (c *conn) prepareCopyIn(ctx context.Context, query string) (driver.Stmt, er
 		raw:      raw,
 		typed:    typed,
 		kinds:    types,
+		framing:  framing,
 	}
 	c.setActiveCopy(ci)
 	go ci.readResult()
@@ -713,6 +1007,11 @@ type copyIn struct {
 	typed  bool
 	kinds  []copyKind
 	header bool
+	// framing is the field separator, NULL marker and header policy the text
+	// row path must use, taken from the statement's own COPY options.
+	framing copyTextFraming
+	// rowStarted records that the first row (or its header line) was written.
+	rowStarted bool
 
 	mu       sync.Mutex
 	err      error
@@ -785,6 +1084,12 @@ func (ci *copyIn) ExecContext(ctx context.Context, args []driver.NamedValue) (dr
 	if ci.raw {
 		return ci.execRaw(args)
 	}
+	// HEADER writes a header line before the first row, as the statement asked:
+	// the server would otherwise consume the first data row as the header.
+	if ci.framing.header && !ci.rowStarted {
+		ci.rowStarted = true
+		ci.buffer = append(ci.buffer, '\n')
+	}
 	for i, arg := range args {
 		if arg.Name != "" {
 			err := errors.New("kingbase: named parameters are not supported by COPY")
@@ -793,9 +1098,9 @@ func (ci *copyIn) ExecContext(ctx context.Context, args []driver.NamedValue) (dr
 			return nil, err
 		}
 		if i > 0 {
-			ci.buffer = append(ci.buffer, '\t')
+			ci.buffer = append(ci.buffer, ci.framing.delimiter)
 		}
-		encoded, err := appendCopyValue(ci.buffer, arg.Value)
+		encoded, err := appendCopyValue(ci.buffer, ci.framing.null, arg.Value)
 		if err != nil {
 			ci.abort(err)
 			_ = ci.complete()
@@ -930,6 +1235,12 @@ func (ci *copyIn) shutdown() {
 
 // finish flushes, sends CopyDone and waits for the server's terminal state.
 func (ci *copyIn) finish() (driver.Result, error) {
+	if ci.doneClosed() {
+		// The server already ended the stream (it hit an error or decided the
+		// COPY was complete). Writing buffered CopyData or another CopyDone
+		// would be a protocol violation, so report its result instead.
+		return nil, ci.complete()
+	}
 	ci.closed = true
 	if ci.typed {
 		if !ci.header {
@@ -1200,12 +1511,14 @@ func (ci *copyIn) rowsAffected() int64 {
 	return ci.affected
 }
 
-// appendCopyValue renders one COPY text value. NULL is the \N marker; text and
-// byte values escape the COPY control characters. A nil field is never a
-// visible string, so an empty string stays an empty field.
-func appendCopyValue(buf []byte, value driver.Value) ([]byte, error) {
+// appendCopyValue renders one COPY text value with the statement's own NULL
+// marker; text and byte values escape the COPY control characters. A nil field
+// is never a visible string, so an empty string stays an empty field.
+func appendCopyValue(buf []byte, nullMarker string, value driver.Value) ([]byte, error) {
 	if value == nil {
-		return append(buf, '\\', 'N'), nil
+		// The marker is compared literally by the server, so it is written as
+		// configured rather than escaped as text.
+		return append(buf, nullMarker...), nil
 	}
 	if _, isBytes := value.([]byte); isBytes {
 		// A byte slice has no spelling the driver can verify without the target

@@ -144,9 +144,9 @@ func planPlaceholders(profile modeProfile, query string) (placeholderPlan, error
 			out.WriteString(query[i:end])
 			i = end
 		case '?':
-			if i+1 < len(query) && (query[i+1] == '|' || query[i+1] == '&') {
-				out.WriteString(query[i : i+2])
-				i += 2
+			if end := questionOperatorEnd(query, i); end > 0 {
+				out.WriteString(query[i:end])
+				i = end
 				continue
 			}
 			if sawExplicit || len(named.names) != 0 {
@@ -185,6 +185,12 @@ func planPlaceholders(profile modeProfile, query string) (placeholderPlan, error
 			if i+1 < len(query) && query[i+1] == '?' {
 				// The jsonpath @? operator, not a named placeholder.
 				out.WriteString("@?")
+				i += 2
+				continue
+			}
+			if i+1 < len(query) && query[i+1] == '@' {
+				// The text-search match operator, not two named placeholders.
+				out.WriteString("@@")
 				i += 2
 				continue
 			}
@@ -471,6 +477,32 @@ func skipSpace(query string, i int) int {
 
 func isASCIIDigit(char byte) bool {
 	return char >= '0' && char <= '9'
+}
+
+// questionOperatorEnd returns the end of the two-byte jsonb operator at i, or
+// zero when the '?' is a placeholder. Only ?| and ?& are operators of their own;
+// in any longer operator run the '?' is an operand, so `?||?` is two placeholders
+// around a concatenation and `WHERE name LIKE ?||'%'` keeps its left operand
+// instead of losing it as an operator.
+func questionOperatorEnd(query string, i int) int {
+	if i+1 >= len(query) || (query[i+1] != '|' && query[i+1] != '&') {
+		return 0
+	}
+	if i+2 < len(query) && isOperatorByte(query[i+2]) {
+		// ?||, ?|>, ?&& and friends: the '?' is the left operand.
+		return 0
+	}
+	return i + 2
+}
+
+// isOperatorByte reports whether char may continue a PostgreSQL operator.
+func isOperatorByte(char byte) bool {
+	switch char {
+	case '|', '&', '?', '!', '+', '-', '*', '/', '<', '>', '=', '~', '#', '%', '^', '@':
+		return true
+	default:
+		return false
+	}
 }
 
 func isIdentifierStart(char byte) bool {

@@ -306,6 +306,125 @@ func finishCopyStream(peer *testpeer.Conn, tag string) bool {
 	return peer.ReadyForQuery(wire.StatusInTransaction) == nil
 }
 
+// TestCopyTextFramingFollowsStatementOptions proves the row-framed text path
+// uses the statement's own DELIMITER, NULL marker and HEADER setting instead of
+// the format defaults.
+func TestCopyTextFramingFollowsStatementOptions(t *testing.T) {
+	var payload strings.Builder
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if !peerBegin(peer) {
+			return
+		}
+		if !peerCopyIn(peer, 2) {
+			return
+		}
+		data, _, failed, err := readCopyStream(peer)
+		if err != nil {
+			peer.Errorf("copy stream: %v", err)
+			return
+		}
+		if failed != "" {
+			peer.Errorf("copy failed: %q", failed)
+			return
+		}
+		payload.WriteString(data)
+		_ = peer.CommandComplete("COPY 2")
+		_ = peer.ReadyForQuery(wire.StatusInTransaction)
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.CommandComplete("COMMIT")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+
+	db := sql.OpenDB(&Connector{cfg: peerConfig(t, srv, "")})
+	defer func() { _ = db.Close() }()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	// No FORMAT option: the driver frames the rows itself, so the options are
+	// the ones it must reproduce.
+	statement, err := tx.Prepare(`COPY t (a, b) FROM STDIN WITH (DELIMITER ',', NULL 'NULL', HEADER true)`)
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	for _, row := range [][]any{{int64(1), nil}, {int64(2), "x"}} {
+		if _, err := statement.Exec(row...); err != nil {
+			t.Fatalf("Exec(%v): %v", row, err)
+		}
+	}
+	if _, err := statement.Exec(); err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	if err := statement.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	// The HEADER line, then two rows using ',' and the statement's NULL marker.
+	want := "\n1,NULL\n2,x\n"
+	if payload.String() != want {
+		t.Fatalf("copy payload = %q, want %q", payload.String(), want)
+	}
+}
+
+// TestCopyTextFramingRejectsUnsupportedHeader proves a header form the driver
+// cannot reproduce fails before the statement is sent.
+func TestCopyTextFramingRejectsUnsupportedHeader(t *testing.T) {
+	if _, err := copyTextFramingOption("COPY t (a) FROM STDIN WITH (HEADER match)"); err == nil {
+		t.Fatal("copyTextFramingOption accepted HEADER match, want a rejection")
+	}
+	if framing, err := copyTextFramingOption("COPY t (a) FROM STDIN WITH (FORMAT E'text', NULL 'x')"); err != nil {
+		t.Fatalf("copyTextFramingOption(E-string): %v", err)
+	} else if framing.null != "x" {
+		t.Errorf("null marker = %q, want x", framing.null)
+	}
+}
+
+// TestCopyInCloseAfterServerEndedStream proves Close reports the server's error
+// instead of writing CopyDone into a stream the server already ended.
+func TestCopyInCloseAfterServerEndedStream(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if !peerBegin(peer) {
+			return
+		}
+		if !peerCopyIn(peer, 1) {
+			return
+		}
+		_ = peer.ErrorResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: testSeverity},
+			wire.ErrorField{Code: wire.ErrorCode, Value: "57014"},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: testAbandoned},
+		)
+		_ = peer.ReadyForQuery(wire.StatusFailedTransaction)
+		drainUntilTerminate(peer)
+	})
+
+	db := sql.OpenDB(&Connector{cfg: peerConfig(t, srv, "")})
+	defer func() { _ = db.Close() }()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	statement, err := tx.Prepare(CopyIn("t", "a"))
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	if err := statement.Close(); err == nil {
+		t.Fatal("Close = nil, want the server's error to be reported")
+	}
+	_ = tx.Rollback()
+}
+
 // drainUntilTerminate ignores late CopyData that the client had already
 // buffered when the server failed the stream.
 func drainUntilTerminate(peer *testpeer.Conn) {
@@ -749,7 +868,7 @@ func TestCopyInBinaryKinds(t *testing.T) {
 		{ModePG, schemaPGCatalog, "date", 4, copyDateDays},
 		{ModePG, schemaPGCatalog, "date", 8, copyDateMicros},
 		{ModePG, schemaPGCatalog, "timestamp", 8, copyTimestamp},
-		{ModePG, schemaPGCatalog, "timestamptz", 8, copyTimestamptz},
+		{ModePG, schemaPGCatalog, pgTypeTimestamptz, 8, copyTimestamptz},
 		{ModePG, schemaPGCatalog, pgTypeTime, 8, copyTime},
 		{ModePG, schemaPGCatalog, "uuid", 16, copyUUID},
 		{ModePG, schemaPGCatalog, "json", -1, copyJSON},
@@ -764,7 +883,7 @@ func TestCopyInBinaryKinds(t *testing.T) {
 		{ModeMySQL, schemaSys, "binary", -1, copyBytea},
 		{ModeSQLServer, schemaSys, "nchar", -1, copyText},
 		{ModeMySQL, schemaSys, "timestamp", 8, copyZonedTimestamp},
-		{ModeMySQL, schemaSys, "timestamptz", 8, copyTimestamptz},
+		{ModeMySQL, schemaSys, pgTypeTimestamptz, 8, copyTimestamptz},
 		{ModeMySQL, schemaSys, "datetime", 8, copyTimestamp},
 		{ModeMySQL, schemaSys, pgTypeTime, 8, copyTime},
 		{ModeSQLServer, schemaSys, pgTypeTime, 8, copyTimeTicks},

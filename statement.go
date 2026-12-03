@@ -283,6 +283,14 @@ func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (drive
 
 // QueryContext runs the prepared statement and returns rows.
 func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	// A sql.Out argument cannot be returned by a query, so it is rejected with
+	// the same error the cached path reports instead of reaching the encoder as
+	// an unknown parameter type.
+	for _, argument := range args {
+		if _, isOut := argument.Value.(outArgument); isOut {
+			return nil, errOutThroughQuery
+		}
+	}
 	values, err := s.bindValues(args)
 	if err != nil {
 		return nil, err

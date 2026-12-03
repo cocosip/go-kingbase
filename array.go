@@ -194,9 +194,9 @@ func arrayElementText(value any) (string, bool, error) {
 		return strconv.FormatFloat(typed, 'g', -1, 64), false, nil
 	case bool:
 		if typed {
-			return "true", false, nil
+			return textTrue, false, nil
 		}
-		return "false", false, nil
+		return textFalse, false, nil
 	case string:
 		return typed, false, nil
 	case []byte:
@@ -758,7 +758,7 @@ func arrayScanner(destination reflect.Value) (sql.Scanner, bool) {
 // parseArrayBool accepts the boolean spellings PostgreSQL emits and documents.
 func parseArrayBool(text string) (bool, error) {
 	switch strings.ToLower(text) {
-	case "t", "true", "y", "yes", "1":
+	case "t", textTrue, "y", "yes", "1":
 		return true, nil
 	case "f", "false", "n", "no", "0":
 		return false, nil
@@ -768,10 +768,12 @@ func parseArrayBool(text string) (bool, error) {
 }
 
 // parseArrayTime parses the date, timestamp and timestamptz forms PostgreSQL
-// emits for temporal arrays.
+// emits for temporal arrays. An offset-bearing element is an instant: the offset
+// is part of the value, so it is parsed as it was written rather than read as
+// UTC wall clock, which shifted every element by the session's own offset.
 func parseArrayTime(text string) (time.Time, error) {
 	for _, layout := range arrayTimeLayouts {
-		if moment, err := time.ParseInLocation(layout, text, time.UTC); err == nil {
+		if moment, err := time.Parse(layout, text); err == nil {
 			return moment, nil
 		}
 	}
@@ -779,6 +781,8 @@ func parseArrayTime(text string) (time.Time, error) {
 }
 
 var arrayTimeLayouts = []string{
+	"2006-01-02 15:04:05.999999999Z07:00:00",
+	"2006-01-02 15:04:05Z07:00:00",
 	"2006-01-02 15:04:05.999999999Z07:00",
 	"2006-01-02 15:04:05.999999999Z07",
 	"2006-01-02T15:04:05.999999999Z07:00",

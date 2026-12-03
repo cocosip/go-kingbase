@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"time"
 	"unicode/utf8"
+
+	"github.com/cocosip/go-kingbase/internal/wire"
 )
 
 // encodeParameter encodes one logical argument for a text-format Bind. The
@@ -89,6 +91,13 @@ func (c *conn) encodePlanParameters(values []driver.Value, targets map[int]targe
 // type has a verified binary layout are sent as binary and the rest stay text;
 // the per-parameter format list makes the mixed batch explicit.
 func (c *conn) encodeParametersWithTypes(values []driver.Value, oids []uint32) ([][]byte, []int16, error) {
+	// The Bind message counts parameters and formats in an int16, so a larger
+	// batch would wrap to a smaller count and desynchronize the server. Reject
+	// it before anything is sent.
+	if len(values) > wire.MaxShortCount {
+		return nil, nil, fmt.Errorf("kingbase: %d parameters exceed the protocol limit of %d",
+			len(values), wire.MaxShortCount)
+	}
 	params := make([][]byte, len(values))
 	formats := make([]int16, len(values))
 	useBinary := c.cfg != nil && c.cfg.BinaryParameters
@@ -326,6 +335,12 @@ func timestampParameter(name string, value driver.Value) ([]byte, bool, error) {
 	if !ok {
 		return nil, false, nil
 	}
+	// The wire carries an int64 of microseconds. UnixMicro wraps silently outside
+	// that range, so an unrepresentable instant is rejected here instead of being
+	// sent as a far-off timestamp.
+	if !representableTimestamp(moment) {
+		return nil, false, fmt.Errorf("kingbase: timestamp parameter %s overflows timestamp", moment)
+	}
 	micros := timestampParameterMicros(moment, name == pgTypeTimestamptz)
 	return binary.BigEndian.AppendUint64(nil, uint64(micros)), true, nil
 }
@@ -354,4 +369,25 @@ func timestampParameterMicros(moment time.Time, withTimeZone bool) int64 {
 			moment.Hour(), moment.Minute(), moment.Second(), moment.Nanosecond(), time.UTC)
 	}
 	return moment.UTC().UnixMicro() - pgEpoch.UnixMicro()
+}
+
+// timestampBounds are the outermost instants whose distance from the PG epoch
+// fits in the int64 microseconds the wire format carries. Computing them from
+// the limits rather than writing prose keeps the check exact at the boundary.
+var (
+	maxTimestampInstant = time.Unix(pgEpoch.Unix()+timestampMaxSeconds, timestampMaxNanos).UTC()
+	minTimestampInstant = time.Unix(pgEpoch.Unix()+timestampMinSeconds, timestampMinNanos).UTC()
+)
+
+const (
+	timestampMaxSeconds = int64(math.MaxInt64) / 1_000_000
+	timestampMaxNanos   = int64(math.MaxInt64) % 1_000_000 * 1_000
+	timestampMinSeconds = int64(math.MinInt64) / 1_000_000
+	timestampMinNanos   = int64(math.MinInt64) % 1_000_000 * 1_000
+)
+
+// representableTimestamp reports whether moment fits the wire's int64
+// microseconds, so an instant that UnixMicro would wrap is rejected.
+func representableTimestamp(moment time.Time) bool {
+	return !moment.Before(minTimestampInstant) && !moment.After(maxTimestampInstant)
 }

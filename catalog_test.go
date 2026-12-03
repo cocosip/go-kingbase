@@ -146,7 +146,7 @@ func TestRowsCoreTextCodecs(t *testing.T) {
 		{17, "A\\000\\\\\\377", []byte{'A', 0x00, '\\', 0xff}, pgTypeBytea, reflect.TypeOf([]byte(nil))},
 		{1082, "2024-01-02", time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC), "date", reflect.TypeOf(time.Time{})},
 		{1114, "2024-01-02 03:04:05.123456", time.Date(2024, 1, 2, 3, 4, 5, 123456000, time.UTC), "timestamp", reflect.TypeOf(time.Time{})},
-		{1184, "2024-01-02 03:04:05.123456+08", time.Date(2024, 1, 2, 3, 4, 5, 123456000, time.FixedZone("", 8*3600)), "timestamptz", reflect.TypeOf(time.Time{})},
+		{1184, "2024-01-02 03:04:05.123456+08", time.Date(2024, 1, 2, 3, 4, 5, 123456000, time.FixedZone("", 8*3600)), pgTypeTimestamptz, reflect.TypeOf(time.Time{})},
 		{2950, "550e8400-e29b-41d4-a716-446655440000", "550e8400-e29b-41d4-a716-446655440000", "uuid", reflect.TypeOf("")},
 		{3802, testJSONBody, testJSONBody, "jsonb", reflect.TypeOf("")},
 		{1186, "1 day 02:03:04", "1 day 02:03:04", "interval", reflect.TypeOf("")},

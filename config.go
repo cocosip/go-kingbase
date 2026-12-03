@@ -108,7 +108,12 @@ type SSLMode int
 
 // Supported TLS trust policies.
 const (
-	SSLDisable SSLMode = iota
+	// SSLModeUnspecified is the zero value: TLS was not configured, so the
+	// documented default (require) applies. Plaintext must be requested with
+	// SSLDisable, which keeps a hand-built Config from silently opting out of
+	// TLS just because the field was left alone.
+	SSLModeUnspecified SSLMode = iota
+	SSLDisable
 	SSLRequire
 	SSLVerifyCA
 	SSLVerifyFull
@@ -117,6 +122,8 @@ const (
 // String returns the normalized sslmode name.
 func (m SSLMode) String() string {
 	switch m {
+	case SSLModeUnspecified:
+		return "unspecified"
 	case SSLDisable:
 		return "disable"
 	case SSLRequire:
@@ -145,12 +152,18 @@ func parseSSLMode(value string) (SSLMode, error) {
 	}
 }
 
+// netDialerDefaultKeepAlive is what net.Dialer uses for a zero KeepAlive. The
+// documented meaning of "keepalives on" is the operating system default, so the
+// driver hands the dialer this value instead of letting zero mean 15 seconds.
+const netDialerDefaultKeepAlive = -1
+
 // Config is a parsed connection configuration. ParseConfig returns an
 // immutable value: no later DSN, environment or server input mutates it.
 type Config struct {
 	// Network is "tcp" or "unix".
 	Network string
-	// Host and Port are the first configured endpoint.
+	// Host and Port are the first configured endpoint. A hand-built Config may
+	// leave Port at zero to request the default port.
 	Host string
 	Port int
 	// Hosts and Ports hold the expanded opt-in endpoint list; both are empty
@@ -171,8 +184,12 @@ type Config struct {
 	SSLKey      string
 	SSLRootCert string
 
-	ConnectTimeout          time.Duration
+	ConnectTimeout time.Duration
+	// KeepAlives is the opt-in flag for a hand-built Config; ParseConfig sets
+	// it. KeepAlivesSet distinguishes "explicitly off" from "not configured"
+	// so an unset field cannot silently disable keepalives.
 	KeepAlives              bool
+	KeepAlivesSet           bool
 	KeepAlivesIdle          time.Duration
 	ApplicationName         string
 	FallbackApplicationName string
@@ -191,6 +208,10 @@ type Config struct {
 
 	Options    string
 	SearchPath string
+
+	// parsed records that ParseConfig already applied the documented defaults
+	// and the environment fallback, so prepare() must not apply either again.
+	parsed bool
 }
 
 // clone returns an independent copy, including the endpoint slices, so a
@@ -303,19 +324,46 @@ func ParseConfig(dsn string) (*Config, error) {
 	if err := cfg.validate(explicit); err != nil {
 		return nil, err
 	}
+	cfg.parsed = true
 	return cfg, nil
 }
 
 // prepare applies the invariants every configuration must satisfy before a
-// connection is attempted: environment fallbacks, rejection of values that would
-// truncate or inject a startup parameter, and the same normalization and
-// validation the DSN path performs. NewConnector calls it for a programmatically
-// built Config, so that path cannot skip a check the parser enforces.
+// connection is attempted: the documented defaults for fields a hand-built
+// Config left alone, rejection of values that would truncate or inject a startup
+// parameter, and the same normalization and validation the DSN path performs.
+//
+// A configuration that already went through ParseConfig is complete: it carries
+// its own explicit/environment decision, so prepare never re-reads KINGBASE_*
+// (doing so would let the environment overwrite an explicit DSN value, or even
+// downgrade TLS). Every public entry point calls prepare, so no path can skip a
+// check the parser enforces.
 func (c *Config) prepare() error {
 	explicit := make(map[paramKind]bool, 8)
-	if err := c.applyEnvironment(explicit); err != nil {
-		return err
+	if !c.parsed {
+		// The caller's own fields win over the environment, exactly as a DSN
+		// value does; the environment only fills what is still absent.
+		c.markExplicitFields(explicit)
+		if err := c.applyEnvironment(explicit); err != nil {
+			return err
+		}
+		c.applyDefaults()
 	}
+	// An unset TLS mode takes the documented default rather than silently
+	// selecting plaintext. A parsed Config already holds a concrete mode, so
+	// this only fires for a field the caller left alone.
+	if c.SSLMode == SSLModeUnspecified {
+		c.SSLMode = SSLRequire
+	}
+	if c.KeepAlivesIdle < 0 {
+		return fmt.Errorf("kingbase: keepalives_idle must not be negative")
+	}
+	if !isUTF8(c.ClientEncoding) {
+		// The DSN path rejects an unsupported encoding in apply(); the
+		// programmatic path must not accept one it silently ignores.
+		return fmt.Errorf("kingbase: unsupported client_encoding %q (only UTF8 is implemented)", c.ClientEncoding)
+	}
+	c.ClientEncoding = encodingUTF8
 	for _, field := range []struct{ name, value string }{
 		{startupUser, c.User},
 		{startupDatabase, c.Database},
@@ -332,6 +380,80 @@ func (c *Config) prepare() error {
 		}
 	}
 	return c.validate(explicit)
+}
+
+// applyDefaults fills the documented defaults for a hand-built Config so the
+// programmatic path behaves like the DSN path.
+func (c *Config) applyDefaults() {
+	if c.Network == "" {
+		c.Network = networkTCP
+	}
+	if c.Port == 0 && len(c.Ports) == 0 {
+		c.Port = defaultPort
+	}
+	if c.Port == 0 && len(c.Ports) > 0 {
+		c.Port = c.Ports[0]
+	}
+	if c.ClientEncoding == "" {
+		c.ClientEncoding = encodingUTF8
+	}
+	if !c.KeepAlivesSet {
+		c.KeepAlives = true
+		c.KeepAlivesSet = true
+	}
+}
+
+// markExplicitFields records the caller-supplied fields so the environment
+// fallback cannot overwrite them and validation sees them as explicit.
+func (c *Config) markExplicitFields(explicit map[paramKind]bool) {
+	if c.Host != "" || len(c.Hosts) > 0 {
+		explicit[paramHost] = true
+	}
+	if c.Port != 0 || len(c.Ports) > 0 {
+		explicit[paramPort] = true
+	}
+	if c.User != "" {
+		explicit[paramUser] = true
+	}
+	if c.Password != "" {
+		explicit[paramPassword] = true
+	}
+	if c.Database != "" {
+		explicit[paramDatabase] = true
+	}
+	if c.CompatibilityMode != ModeAuto {
+		explicit[paramCompatibilityMode] = true
+	}
+	if c.SSLMode != SSLModeUnspecified {
+		explicit[paramSSLMode] = true
+	}
+	if c.SSLCert != "" {
+		explicit[paramSSLCert] = true
+	}
+	if c.SSLKey != "" {
+		explicit[paramSSLKey] = true
+	}
+	if c.SSLRootCert != "" {
+		explicit[paramSSLRootCert] = true
+	}
+	if c.ApplicationName != "" {
+		explicit[paramApplicationName] = true
+	}
+	if c.FallbackApplicationName != "" {
+		explicit[paramFallbackApplicationName] = true
+	}
+	if c.Options != "" {
+		explicit[paramOptions] = true
+	}
+	if c.SearchPath != "" {
+		explicit[paramSearchPath] = true
+	}
+	if c.ConnectTimeout != 0 {
+		explicit[paramConnectTimeout] = true
+	}
+	if c.TargetSessionAttrs != TargetSessionAny {
+		explicit[paramTargetSessionAttrs] = true
+	}
 }
 
 // environmentPrefix marks the driver's fallback environment variables.
@@ -370,7 +492,10 @@ func (c *Config) applyEnvironment(explicit map[paramKind]bool) error {
 	names := make(map[paramKind]string, len(entries))
 	for _, item := range entries {
 		if previous, seen := values[item.kind]; seen {
-			if previous != item.value {
+			// Two aliases disagree only when they mean different values: a
+			// case-only difference in an enum spelling normalizes to the same
+			// setting, so it must not reject a working configuration.
+			if !sameParameterValue(item.kind, previous, item.value) {
 				return fmt.Errorf("kingbase: conflicting environment variables %s and %s", names[item.kind], item.name)
 			}
 			continue
@@ -410,6 +535,35 @@ func (c *Config) applyEnvironment(explicit map[paramKind]bool) error {
 // "://". libpq values may legitimately contain "://" (a password, options or
 // an application name), so the whole input is not judged by that substring
 // alone.
+// sameParameterValue compares two spellings of one parameter. Enum-valued
+// parameters are case-insensitive and ignore underscores, so comparing their
+// raw bytes would reject two aliases that select the same setting.
+func sameParameterValue(kind paramKind, a, b string) bool {
+	switch kind {
+	case paramSSLMode:
+		if left, err := parseSSLMode(a); err == nil {
+			if right, err := parseSSLMode(b); err == nil {
+				return left == right
+			}
+		}
+	case paramCompatibilityMode:
+		if left, err := parseCompatibilityMode(a); err == nil {
+			if right, err := parseCompatibilityMode(b); err == nil {
+				return left == right
+			}
+		}
+	case paramWireProtocol:
+		return strings.EqualFold(a, b)
+	case paramTargetSessionAttrs:
+		if left, err := parseTargetSessionAttrs(a); err == nil {
+			if right, err := parseTargetSessionAttrs(b); err == nil {
+				return left == right
+			}
+		}
+	}
+	return a == b
+}
+
 func isURLDSN(dsn string) bool {
 	schemeEnd := strings.Index(dsn, "://")
 	if schemeEnd <= 0 {
@@ -663,9 +817,9 @@ const maxConnectTimeoutSeconds = int64(math.MaxInt64) / int64(time.Second)
 
 func parseBoolParameter(name, value string) (bool, error) {
 	switch strings.ToLower(value) {
-	case "yes", "true", "on", "1":
+	case "yes", textTrue, "on", "1":
 		return true, nil
-	case "no", "false", "off", "0":
+	case "no", textFalse, "off", "0":
 		return false, nil
 	default:
 		return false, fmt.Errorf("kingbase: invalid %s %q (want yes or no)", name, value)
@@ -709,11 +863,19 @@ func (c *Config) validateEnums() error {
 	default:
 		return fmt.Errorf("kingbase: unknown network %q (want tcp or unix)", c.Network)
 	}
-	if c.SSLMode < SSLDisable || c.SSLMode > SSLVerifyFull {
+	if c.SSLMode < SSLModeUnspecified || c.SSLMode > SSLVerifyFull {
 		return fmt.Errorf("kingbase: invalid sslmode value %d", int(c.SSLMode))
 	}
 	if c.CompatibilityMode < ModeAuto || c.CompatibilityMode > ModeSQLServer {
 		return fmt.Errorf("kingbase: invalid compatibilityMode value %d", int(c.CompatibilityMode))
+	}
+	if c.TargetSessionAttrs < TargetSessionAny || c.TargetSessionAttrs > TargetSessionReadOnly {
+		// An out-of-range policy would otherwise be silently unenforced, which
+		// turns a routing requirement into a fail-open default.
+		return fmt.Errorf("kingbase: invalid targetSessionAttrs value %d", int(c.TargetSessionAttrs))
+	}
+	if c.WireProtocol != WirePG && c.WireProtocol != WireMySQL {
+		return fmt.Errorf("kingbase: invalid wireProtocol value %d", int(c.WireProtocol))
 	}
 	for _, port := range append([]int{c.Port}, c.Ports...) {
 		if port < 1 || port > 65535 {
@@ -726,9 +888,6 @@ func (c *Config) validateEnums() error {
 // validateHosts normalizes the configured hosts and checks the TLS posture
 // against them, so an unsupported combination fails before dialling.
 func (c *Config) validateHosts(explicit map[paramKind]bool) error {
-	for i, host := range c.Hosts {
-		c.Hosts[i] = trimHostBrackets(host)
-	}
 	if c.Host != "" {
 		hosts := strings.Split(c.Host, ",")
 		for i := range hosts {
@@ -736,23 +895,40 @@ func (c *Config) validateHosts(explicit map[paramKind]bool) error {
 			// as the URL form, so the dial address is never doubled.
 			hosts[i] = trimHostBrackets(hosts[i])
 		}
-		for _, host := range hosts {
-			if host == "" || strings.ContainsAny(host, " \t\r\n") {
-				return fmt.Errorf("kingbase: invalid host %q", host)
-			}
-			if strings.HasPrefix(host, "/") && len(hosts) > 1 {
-				return fmt.Errorf("kingbase: a unix socket host cannot be combined with other hosts")
-			}
-		}
 		if len(hosts) > 1 {
 			c.Hosts = hosts
 		}
 		c.Host = hosts[0]
 	}
-	hostCount := len(c.Hosts)
-	if hostCount == 0 {
-		hostCount = 1
+	// Hosts holds every candidate, whichever field supplied it, so the per-host
+	// checks below cannot be skipped by populating the list directly.
+	hosts := c.Hosts
+	if len(hosts) == 0 {
+		if c.Host == "" {
+			// An explicit empty host uses the local default, matching libpq's
+			// local behavior without implicitly selecting a socket.
+			c.Host = "localhost"
+		}
+		hosts = []string{c.Host}
 	}
+	for i, host := range hosts {
+		host = trimHostBrackets(host)
+		if host == "" || strings.ContainsAny(host, " \t\r\n") {
+			return fmt.Errorf("kingbase: invalid host %q", host)
+		}
+		if strings.IndexByte(host, 0) >= 0 {
+			return fmt.Errorf("kingbase: host contains a NUL byte")
+		}
+		if strings.HasPrefix(host, "/") && len(hosts) > 1 {
+			return fmt.Errorf("kingbase: a unix socket host cannot be combined with other hosts")
+		}
+		hosts[i] = host
+	}
+	if len(c.Hosts) > 0 {
+		c.Hosts = hosts
+		c.Host = hosts[0]
+	}
+	hostCount := len(hosts)
 	if len(c.Ports) > hostCount {
 		return fmt.Errorf("kingbase: %d ports cannot be matched to %d hosts", len(c.Ports), hostCount)
 	}
@@ -769,10 +945,10 @@ func (c *Config) validateHosts(explicit map[paramKind]bool) error {
 		}
 		c.SSLMode = SSLDisable
 	} else {
-		if c.Host == "" {
-			// An explicit empty host uses the local default, matching libpq's
-			// local behavior without implicitly selecting a socket.
-			c.Host = "localhost"
+		if c.Network == networkUnix {
+			// A unix socket directory is derived from the host, so an explicit
+			// network with a TCP host would build a nonsense socket path.
+			return fmt.Errorf("kingbase: network %q requires a host paths starting with /", networkUnix)
 		}
 		if c.SSLMode == SSLDisable && (c.SSLCert != "" || c.SSLKey != "" || c.SSLRootCert != "") {
 			// Explicit TLS material must not be silently ignored.
@@ -786,6 +962,14 @@ func (c *Config) validateHosts(explicit map[paramKind]bool) error {
 // parameter list: authority fields first, then query fields so that query
 // values override them.
 func parseURLDSN(dsn string) ([]parameter, error) {
+	// A host list carries one comma-separated host per element, with an optional
+	// port each. Go's URL parser has no such form: it either rejects the
+	// authority outright (IPv6 literals) or folds the whole list into one host
+	// and takes the last port, so the list is split here and replaced by a
+	// placeholder host before the rest of the URL is parsed.
+	if authority, hostPart, ok := splitURLAuthority(dsn); ok && strings.Contains(hostPart, ",") {
+		return parseURLListDSN(dsn, authority, hostPart)
+	}
 	u, err := url.Parse(dsn)
 	if err != nil {
 		// url.Error quotes the whole input, which would echo the password.
@@ -824,6 +1008,150 @@ func parseURLDSN(dsn string) ([]parameter, error) {
 	return append(params, query...), nil
 }
 
+// splitURLAuthority returns the scheme-qualified authority text, its host part
+// (the authority without userinfo) and whether the DSN has one at all.
+func splitURLAuthority(dsn string) (authority, hostPart string, ok bool) {
+	schemeEnd := strings.Index(dsn, "://")
+	if schemeEnd <= 0 {
+		return "", "", false
+	}
+	rest := dsn[schemeEnd+3:]
+	end := strings.IndexAny(rest, "/?#")
+	if end < 0 {
+		end = len(rest)
+	}
+	authority = rest[:end]
+	hostPart = authority
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		hostPart = authority[at+1:]
+	}
+	return authority, hostPart, true
+}
+
+// parseURLListDSN parses a URL whose authority carries a host list. The host
+// part is replaced by a placeholder so url.Parse still validates the userinfo,
+// path and query, and the real endpoints are substituted afterwards.
+func parseURLListDSN(dsn, authority, hostPart string) ([]parameter, error) {
+	hosts, ports, err := parseURLAuthority(hostPart)
+	if err != nil {
+		return nil, err
+	}
+	placeholder := authority[:len(authority)-len(hostPart)] + "h"
+	u, err := url.Parse(strings.Replace(dsn, "://"+authority, "://"+placeholder, 1))
+	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return nil, fmt.Errorf("kingbase: invalid DSN URL: %w", urlErr.Err)
+		}
+		return nil, fmt.Errorf("kingbase: invalid DSN URL: %w", err)
+	}
+	switch u.Scheme {
+	case "kingbase", "postgres", "postgresql":
+	default:
+		return nil, fmt.Errorf("kingbase: unsupported DSN scheme %q", u.Scheme)
+	}
+
+	var params []parameter
+	if u.User != nil {
+		params = append(params, parameter{key: "user", value: u.User.Username()})
+		if password, ok := u.User.Password(); ok {
+			params = append(params, parameter{key: "password", value: password})
+		}
+	}
+	params = append(params, parameter{key: "host", value: strings.Join(hosts, ",")})
+	if len(ports) > 0 {
+		portText := make([]string, len(ports))
+		for i, port := range ports {
+			portText[i] = strconv.Itoa(port)
+		}
+		params = append(params, parameter{key: "port", value: strings.Join(portText, ",")})
+	}
+	if database := strings.TrimPrefix(u.Path, "/"); database != "" {
+		params = append(params, parameter{key: "dbname", value: database})
+	}
+	query, err := parseQuery(u.RawQuery)
+	if err != nil {
+		return nil, err
+	}
+	return append(params, query...), nil
+}
+
+// parseURLAuthority splits a URL authority into its host list and its port
+// list. A port must be given for every host or for none, because a partial list
+// would silently attach one host's port to another. IPv6 literals stay
+// bracketed in the DSN but are returned without brackets.
+func parseURLAuthority(authority string) ([]string, []int, error) {
+	if authority == "" {
+		return nil, nil, nil
+	}
+	parts := strings.Split(authority, ",")
+	hosts := make([]string, len(parts))
+	ports := make([]int, len(parts))
+	withPort := 0
+	for i, part := range parts {
+		host, port, err := splitHostPort(part)
+		if err != nil {
+			return nil, nil, err
+		}
+		hosts[i] = host
+		ports[i] = port
+		if port != 0 {
+			withPort++
+		}
+	}
+	if withPort == 0 {
+		return hosts, nil, nil
+	}
+	if withPort != len(parts) {
+		return nil, nil, fmt.Errorf("kingbase: a URL host list must name a port for every host or for none")
+	}
+	return hosts, ports, nil
+}
+
+// splitHostPort parses one authority element, returning zero for a missing
+// port.
+func splitHostPort(part string) (string, int, error) {
+	if strings.HasPrefix(part, "[") {
+		end := strings.IndexByte(part, ']')
+		if end < 0 {
+			return "", 0, fmt.Errorf("kingbase: invalid host %q in the DSN URL", part)
+		}
+		host := part[1:end]
+		rest := part[end+1:]
+		if rest == "" {
+			return host, 0, nil
+		}
+		if !strings.HasPrefix(rest, ":") {
+			return "", 0, fmt.Errorf("kingbase: invalid host %q in the DSN URL", part)
+		}
+		port, err := parseAuthorityPort(rest[1:], part)
+		return host, port, err
+	}
+	colon := strings.LastIndexByte(part, ':')
+	if colon < 0 {
+		if part == "" {
+			return "", 0, fmt.Errorf("kingbase: empty host in the DSN URL")
+		}
+		return part, 0, nil
+	}
+	// A bare IPv6 literal without brackets is not a valid URL authority, so a
+	// suffix that is not numeric means the caller wrote one: reject it rather
+	// than treating the address text as a port.
+	port, err := parseAuthorityPort(part[colon+1:], part)
+	if err != nil {
+		return "", 0, err
+	}
+	return part[:colon], port, nil
+}
+
+func parseAuthorityPort(text, whole string) (int, error) {
+	port, err := strconv.Atoi(text)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, fmt.Errorf("kingbase: invalid port in the DSN URL host %q", whole)
+	}
+	return port, nil
+}
+
 // parseQuery decodes URL query pairs in input order. Parsing it by hand keeps
 // the global order needed by last-occurrence-wins duplicate semantics and by
 // alias collisions such as compatibilityMode followed by mode.
@@ -842,11 +1170,15 @@ func parseQuery(raw string) ([]parameter, error) {
 			// silently changes settings such as sslmode or password.
 			return nil, fmt.Errorf("kingbase: DSN query parameter %q has no value", pair)
 		}
-		key, err := url.QueryUnescape(rawKey)
+		// QueryUnescape applies form encoding, where "+" means a space. In a
+		// URI query it is a literal plus, which is what a password may contain,
+		// so both halves are unescaped with path semantics (the same rule the
+		// authority form uses).
+		key, err := url.PathUnescape(rawKey)
 		if err != nil {
 			return nil, fmt.Errorf("kingbase: invalid DSN query parameter name %q: %w", rawKey, err)
 		}
-		value, err := url.QueryUnescape(rawValue)
+		value, err := url.PathUnescape(rawValue)
 		if err != nil {
 			return nil, fmt.Errorf("kingbase: invalid value for DSN query parameter %q: %w", key, err)
 		}

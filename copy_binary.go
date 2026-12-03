@@ -339,17 +339,27 @@ func copyRelationName(tokens []sqlToken, index int) (string, int, bool) {
 	if first.kind != sqlTokenWord && first.kind != sqlTokenQuotedIdentifier {
 		return "", index, false
 	}
-	parts := []string{first.text}
+	parts := []string{relationPart(first)}
 	index++
 	if index+1 < len(tokens) && tokens[index].kind == sqlTokenPunctuation && tokens[index].text == "." {
 		second := tokens[index+1]
 		if second.kind != sqlTokenWord && second.kind != sqlTokenQuotedIdentifier {
 			return "", index, false
 		}
-		parts = append(parts, second.text)
+		parts = append(parts, relationPart(second))
 		index += 2
 	}
 	return quoteRelation(parts), index, true
+}
+
+// relationPart folds an unquoted relation name the way the catalog stores it. A
+// quoted name is taken literally, so `COPY "MyTable"` and `COPY mytable` reach
+// the right relation instead of looking up the raw spelling.
+func relationPart(token sqlToken) string {
+	if token.kind == sqlTokenQuotedIdentifier {
+		return token.text
+	}
+	return foldIdentifier(token.text)
 }
 
 // quoteRelation renders a one or two part relation name for to_regclass.

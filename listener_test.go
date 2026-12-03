@@ -31,6 +31,63 @@ func listenContext(t *testing.T) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), 5*time.Second)
 }
 
+// TestNewListenerValidatesConfiguration proves the listener reuses the connector
+// path: a NUL in a startup parameter used to split into an injected parameter,
+// and a missing dbname stayed empty instead of defaulting to the user, because
+// NewListener built the Connector directly and skipped preparation.
+func TestNewListenerValidatesConfiguration(t *testing.T) {
+	ctx, cancel := listenContext(t)
+	defer cancel()
+
+	// A NUL would truncate the startup packet and inject the rest as parameters.
+	rejected := &Config{
+		User: testUser, Host: "h", Port: 1, SSLMode: SSLDisable,
+		ApplicationName: "app\x00options\x00-c search_path=evil",
+	}
+	if _, err := NewListener(ctx, rejected, "news"); err == nil || !strings.Contains(err.Error(), "NUL") {
+		t.Fatalf("NewListener accepted a NUL in a startup parameter: %v", err)
+	}
+
+	// The listener's connection carries the same defaults as a connector's.
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		params, err := peer.ReadStartup()
+		if err != nil {
+			peer.Errorf("ReadStartup: %v", err)
+			return
+		}
+		seen := map[string]string{}
+		for _, param := range params {
+			seen[param[0]] = param[1]
+		}
+		if seen["database"] != testUser {
+			peer.Errorf("startup database = %q, want the user name %q", seen["database"], testUser)
+		}
+		if seen["client_encoding"] != encodingUTF8 {
+			peer.Errorf("startup client_encoding = %q, want utf8", seen["client_encoding"])
+		}
+		if err := peer.StartupOK(nil); err != nil {
+			return
+		}
+		if !listenScript(peer) {
+			return
+		}
+		waitTerminate(peer)
+	})
+	cfg, err := ParseConfig("host=127.0.0.1 port=1 user=" + testUser + " sslmode=disable")
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	cfg.Port = peerConfig(t, srv, "").Port
+	cfg.Host = peerConfig(t, srv, "").Host
+	listener, err := NewListener(ctx, cfg, "news")
+	if err != nil {
+		t.Fatalf("NewListener: %v", err)
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
 func TestListenerDeliversNotifications(t *testing.T) {
 	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
 		if !startupOK(peer) {

@@ -66,7 +66,14 @@ func NewListener(ctx context.Context, cfg *Config, channels ...string) (*Listene
 		}
 		quoted[i] = QuoteIdentifier(channel)
 	}
-	physical, err := newConnector(cfg).Connect(ctx)
+	// Prepare goes through the same defaults and validation as NewConnector:
+	// building the Connector directly would skip the NUL-injection guard on the
+	// startup packet and leave dbname unset instead of defaulting to the user.
+	connector, err := NewConnector(cfg)
+	if err != nil {
+		return nil, err
+	}
+	physical, err := connector.Connect(ctx)
 	if err != nil {
 		return nil, err
 	}

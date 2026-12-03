@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/cocosip/go-kingbase/internal/testpeer"
 	"github.com/cocosip/go-kingbase/internal/wire"
@@ -141,6 +142,52 @@ func TestResetSessionIdleIsNoop(t *testing.T) {
 	physical := &conn{netConn: client, txStatus: wire.StatusIdle}
 	if err := physical.ResetSession(context.Background()); err != nil {
 		t.Fatalf("ResetSession on idle connection: %v", err)
+	}
+}
+
+// TestResetSessionBoundsStalledRollback proves the checkout reset returns on its
+// own cleanup ceiling even when the server never answers, so a wedged session
+// cannot block a pool checkout forever (architecture §19).
+func TestResetSessionBoundsStalledRollback(t *testing.T) {
+	if resetCleanupCeiling > 10*time.Second {
+		t.Fatalf("resetCleanupCeiling = %v, want the documented 5 seconds or less", resetCleanupCeiling)
+	}
+	release := make(chan struct{})
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.CommandComplete(testBeginSQL)
+		_ = peer.ReadyForQuery(wire.StatusInTransaction)
+		// Read the ROLLBACK but never answer it: the reset must bound itself.
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		<-release
+		waitTerminate(peer)
+	})
+	defer close(release)
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if _, err := physical.ExecContext(context.Background(), testBeginSQL, nil); err != nil {
+		t.Fatalf("BEGIN: %v", err)
+	}
+	start := time.Now()
+	err = physical.ResetSession(context.Background())
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("ResetSession on a stalled peer returned nil")
+	}
+	if elapsed > resetCleanupCeiling+2*time.Second {
+		t.Fatalf("ResetSession took %v, want it bounded by %v", elapsed, resetCleanupCeiling)
+	}
+	if physical.netConn != nil {
+		t.Error("a reset that could not be completed must retire the connection")
 	}
 }
 

@@ -297,6 +297,47 @@ func TestArrayScanTemporalElements(t *testing.T) {
 	}
 }
 
+// TestArrayScanTemporalElementOffsets proves an offset-bearing temporal element
+// is decoded as the instant it names, matching the scalar timestamptz path, and
+// that a historical sub-minute offset survives instead of being truncated to
+// whole minutes. Reading the wall clock as UTC shifted each element by the
+// session's own offset, and the Z07 layout dropped the seconds of a historical
+// zone such as Monrovia's -00:44:30.
+func TestArrayScanTemporalElementOffsets(t *testing.T) {
+	for _, testCase := range []struct {
+		name   string
+		source string
+		want   time.Time
+	}{
+		{"utc", `{"2020-01-02 03:04:05+00"}`, time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)},
+		{"positive offset", `{"2020-01-02 03:04:05+05:30"}`, time.Date(2020, 1, 1, 21, 34, 5, 0, time.UTC)},
+		{"negative offset", `{"2020-01-02 03:04:05-08:00"}`, time.Date(2020, 1, 2, 11, 4, 5, 0, time.UTC)},
+		{"historical seconds", `{"1900-01-02 03:04:05-00:44:30"}`, time.Date(1900, 1, 2, 3, 48, 35, 0, time.UTC)},
+		{"historical positive", `{"1900-01-02 03:04:05+00:19:32"}`, time.Date(1900, 1, 2, 2, 44, 33, 0, time.UTC)},
+		{"fractional", `{"2020-01-02 03:04:05.5+05:30"}`, time.Date(2020, 1, 1, 21, 34, 5, 500_000_000, time.UTC)},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			var got Array[time.Time]
+			if err := got.Scan(testCase.source); err != nil {
+				t.Fatalf("Scan(%q): %v", testCase.source, err)
+			}
+			if len(got.Elements) != 1 {
+				t.Fatalf("Elements = %v, want one element", got.Elements)
+			}
+			if !got.Elements[0].Equal(testCase.want) {
+				t.Errorf("element = %s, want %s", got.Elements[0].UTC(), testCase.want)
+			}
+			// The scalar path is the contract; both must name the same instant.
+			text := testCase.source[2 : len(testCase.source)-2]
+			if scalar, ok := decodeTimestamptz(text, timestamptzLayouts, time.UTC); ok {
+				if delta := got.Elements[0].Sub(scalar); delta != 0 {
+					t.Errorf("array and scalar paths disagree by %v", delta)
+				}
+			}
+		})
+	}
+}
+
 func TestArrayScanRejectsMalformedInput(t *testing.T) {
 	cases := []struct {
 		name   string

@@ -13,12 +13,13 @@ const (
 	scramTestClientFinal = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0," +
 		"p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
 	scramTestServerFinal = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+	scramTestPassword    = "pencil"
 )
 
 func newTestSCRAMClient() *SCRAMClient {
 	return &SCRAMClient{
 		username: "user",
-		password: "pencil",
+		password: scramTestPassword,
 		nonce:    "rOprNGfwEbeRWgbNEkqO",
 	}
 }
@@ -37,6 +38,75 @@ func TestSCRAMRFCVector(t *testing.T) {
 	}
 	if err := client.VerifyServerFinal([]byte(scramTestServerFinal)); err != nil {
 		t.Fatalf("VerifyServerFinal: %v", err)
+	}
+}
+
+// TestSCRAMPasswordAppliesMappingTables proves the SASLprep mapping steps are
+// applied to the password before it is hashed: a soft hyphen disappears and a
+// non-ASCII space becomes a plain space, so a password the server prepared
+// matches.
+func TestSCRAMPasswordAppliesMappingTables(t *testing.T) {
+	for _, testCase := range []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"ascii unchanged", scramTestPassword, scramTestPassword},
+		{"soft hyphen dropped", "pen\u00adcil", "pencil"},
+		{"zero width space dropped", "pen\u200bcil", "pencil"},
+		{"zwj dropped", "pen\u200dcil", "pencil"},
+		{"bom dropped", "pen\ufeffcil", "pencil"},
+		{"nbsp becomes space", "pen\u00a0cil", "pen cil"},
+		{"ideographic space", "pen\u3000cil", "pen cil"},
+		{"narrow nbsp", "pen\u202fcil", "pen cil"},
+		{"accented kept", "pençil", "pençil"},
+		{"emoji kept", "pencil🔑", "pencil🔑"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			got := prepareSCRAMPassword(testCase.input)
+			if got != testCase.want {
+				t.Errorf("prepareSCRAMPassword(%q) = %q, want %q", testCase.input, got, testCase.want)
+			}
+		})
+	}
+}
+
+// TestSCRAMPasswordKeepsProhibitedInputRaw proves a password carrying a control,
+// private-use, surrogate or tagging character is used unchanged, exactly as the
+// PostgreSQL server stored it. Rejecting it, or normalizing it, would deny a
+// login that works with every other client.
+func TestSCRAMPasswordKeepsProhibitedInputRaw(t *testing.T) {
+	for _, testCase := range []struct {
+		name  string
+		input string
+	}{
+		{"ascii control", "pencil\x00"},
+		{"tab", "pen\tcil"},
+		{"delete", "pencil\x7f"},
+		{"c1 control", "pen\u0085cil"},
+		{"private use", "pen\ue000cil"},
+		{"non-character", "pen\ufdd0cil"},
+		{"bidi override", "pen\u202ecil"},
+		{"left-to-right mark", "pen\u200ecil"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			if got := prepareSCRAMPassword(testCase.input); got != testCase.input {
+				t.Fatalf("prepareSCRAMPassword(%q) = %q, want the raw password", testCase.input, got)
+			}
+		})
+	}
+	// Invalid UTF-8 is likewise used unchanged.
+	invalid := "pen\xffcil"
+	if got := prepareSCRAMPassword(invalid); got != invalid {
+		t.Fatalf("prepareSCRAMPassword(invalid UTF-8) = %q, want the raw bytes", got)
+	}
+}
+
+// TestSCRAMRFCVectorStillMatches proves the RFC 7677 vector is unchanged by the
+// preparation step: an ASCII password prepares to itself.
+func TestSCRAMRFCVectorStillMatches(t *testing.T) {
+	if got := prepareSCRAMPassword(scramTestPassword); got != scramTestPassword {
+		t.Fatalf("prepareSCRAMPassword(%q) = %q; the RFC vector password must prepare to itself", scramTestPassword, got)
 	}
 }
 

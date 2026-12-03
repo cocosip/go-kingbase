@@ -117,6 +117,22 @@ func TestSetTxStatusRejectsUnknownStatus(t *testing.T) {
 	}
 }
 
+// TestPreparedQueryRejectsOutArgument proves the prepared path reports the same
+// named error as the cached path, instead of failing with an unknown parameter
+// type from the encoder.
+func TestPreparedQueryRejectsOutArgument(t *testing.T) {
+	out, err := newOutArgument(sql.Out{Dest: new(int64)})
+	if err != nil {
+		t.Fatalf("newOutArgument: %v", err)
+	}
+	statement := &stmt{conn: &conn{}}
+	_, err = statement.QueryContext(context.Background(),
+		[]driver.NamedValue{{Ordinal: 1, Value: out}})
+	if !errors.Is(err, errOutThroughQuery) {
+		t.Fatalf("prepared QueryContext error = %v, want %v", err, errOutThroughQuery)
+	}
+}
+
 // TestQueryRejectsOutArgument proves sql.Out is refused by Query instead of
 // reaching the parameter encoder.
 func TestQueryRejectsOutArgument(t *testing.T) {
@@ -596,6 +612,66 @@ func TestQueryEarlyCloseDrains(t *testing.T) {
 		t.Fatalf("Exec after early Close: %v", err)
 	}
 	_ = physical.Close()
+}
+
+// TestQueryBatchSkipsColumnlessStatement proves a statement that returns no
+// columns between two column-returning statements is not announced as an empty
+// result set: the later set stays reachable and the session stays usable.
+func TestQueryBatchSkipsColumnlessStatement(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.RowDescription(selectColumns()[:1])
+		_ = peer.DataRow([][]byte{[]byte("1")})
+		_ = peer.CommandComplete("SELECT 1")
+		// The UPDATE returns no columns at all.
+		_ = peer.CommandComplete("UPDATE 1")
+		_ = peer.RowDescription(selectColumns()[:1])
+		_ = peer.DataRow([][]byte{[]byte("2")})
+		_ = peer.CommandComplete("SELECT 1")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	result, err := physical.QueryContext(context.Background(), "SELECT 1; UPDATE t SET x=1; SELECT 2", nil)
+	if err != nil {
+		t.Fatalf("QueryContext: %v", err)
+	}
+	defer func() { _ = result.Close() }()
+
+	dest := make([]driver.Value, 1)
+	if err := result.Next(dest); err != nil || dest[0] != int64(1) {
+		t.Fatalf("first set row = %v, err %v", dest, err)
+	}
+	if err := result.Next(dest); !errors.Is(err, io.EOF) {
+		t.Fatalf("second Next = %v, want EOF for the first set", err)
+	}
+	if !result.(driver.RowsNextResultSet).HasNextResultSet() {
+		t.Fatal("HasNextResultSet = false, want the later statement's set")
+	}
+	if err := result.(driver.RowsNextResultSet).NextResultSet(); err != nil {
+		t.Fatalf("NextResultSet: %v", err)
+	}
+	if names := result.Columns(); len(names) != 1 {
+		t.Fatalf("second set columns = %v, want the column-returning statement's single column", names)
+	}
+	if err := result.Next(dest); err != nil || dest[0] != int64(2) {
+		t.Fatalf("second set row = %v, err %v (want 2 from the last statement)", dest, err)
+	}
+	if err := result.Next(dest); !errors.Is(err, io.EOF) {
+		t.Fatalf("end of second set = %v, want EOF", err)
+	}
+	if physical.netConn == nil {
+		t.Fatal("the connection was retired although the server behaved legally")
+	}
 }
 
 func TestQueryMultipleResultSets(t *testing.T) {

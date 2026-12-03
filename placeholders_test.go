@@ -24,6 +24,16 @@ func TestPlanPlaceholders(t *testing.T) {
 		{"operators", "SELECT data ?| array['a'], data ?& array['b'], data::jsonb @> '{}'", "SELECT data ?| array['a'], data ?& array['b'], data::jsonb @> '{}'", 0},
 		{"jsonpath operator", "SELECT data @? '$.a' FROM t", "SELECT data @? '$.a' FROM t", 0},
 		{"array slices", "SELECT arr[1:n], payload[:length(payload)] FROM t", "SELECT arr[1:n], payload[:length(payload)] FROM t", 0},
+		// A '?' that starts a longer operator run is an operand, not an
+		// operator byte: the concatenation must keep its left placeholder.
+		{"concatenated placeholders", "SELECT ?||?", "SELECT $1||$2", 2},
+		{"concatenated like operand", "SELECT name FROM t WHERE name LIKE ?||'%'", "SELECT name FROM t WHERE name LIKE $1||'%'", 1},
+		{"concatenation in predicate", "SELECT ?||?||?", "SELECT $1||$2||$3", 3},
+		// The two-byte jsonb operators still pass through.
+		{"jsonb containment beside a placeholder", "SELECT data ?| array[?]", "SELECT data ?| array[$1]", 1},
+		// The text-search match operator is not two named placeholders.
+		{"text search operator", "SELECT to_tsvector(body) @@ plainto_tsquery('x') FROM t", "SELECT to_tsvector(body) @@ plainto_tsquery('x') FROM t", 0},
+		{"text search operator with placeholder", "SELECT to_tsvector(body) @@ plainto_tsquery(?) FROM t", "SELECT to_tsvector(body) @@ plainto_tsquery($1) FROM t", 1},
 		{"dollar in identifier", "SELECT foo$1, bar FROM t", "SELECT foo$1, bar FROM t", 0},
 		{"dollar in identifier with placeholder", "SELECT foo$1, ? FROM t", "SELECT foo$1, $1 FROM t", 1},
 		{"named colon", "SELECT * FROM t WHERE id = :id AND name = :name", "SELECT * FROM t WHERE id = $1 AND name = $2", 2},

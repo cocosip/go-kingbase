@@ -44,6 +44,69 @@ func TestDecoderBytesRejectsOversizedLength(t *testing.T) {
 }
 
 // TestDecodeCopyInResponseRejectsUnknownFormat pins the format byte contract.
+// TestDecodeRowDescriptionRejectsUnknownFormat proves a result column whose
+// format is neither text nor binary is a protocol error. Reading an undefined
+// format as text would silently reinterpret the column payload.
+func TestDecodeRowDescriptionRejectsUnknownFormat(t *testing.T) {
+	build := func(format int16) []byte {
+		payload := AppendInt16(nil, 1)
+		payload = AppendString(payload, "a")
+		payload = AppendInt32(payload, 0)
+		payload = AppendInt16(payload, 0)
+		payload = AppendInt32(payload, 23)
+		payload = AppendInt16(payload, 4)
+		payload = AppendInt32(payload, -1)
+		return AppendInt16(payload, format)
+	}
+	for _, format := range []int16{2, -1, 7} {
+		if _, err := DecodeRowDescription(build(format)); err == nil {
+			t.Errorf("DecodeRowDescription accepted column format %d", format)
+		}
+	}
+	for _, format := range []int16{0, 1} {
+		columns, err := DecodeRowDescription(build(format))
+		if err != nil || len(columns) != 1 || columns[0].Format != format {
+			t.Errorf("DecodeRowDescription(format %d) = %+v, %v", format, columns, err)
+		}
+	}
+}
+
+// TestDecodeCountsAreBoundedByPayload proves an announced element count cannot
+// drive a large allocation from a tiny payload: the decoder stays bounded by what
+// the message could actually hold.
+func TestDecodeCountsAreBoundedByPayload(t *testing.T) {
+	// A two-byte RowDescription announces 32767 fields and nothing else.
+	announced := AppendInt16(nil, MaxShortCount)
+	if _, err := DecodeRowDescription(announced); err == nil {
+		t.Fatal("DecodeRowDescription accepted a field count with no fields")
+	}
+	if _, err := DecodeDataRow(announced); err == nil {
+		t.Fatal("DecodeDataRow accepted a column count with no columns")
+	}
+	if _, err := DecodeParameterDescription(announced); err == nil {
+		t.Fatal("DecodeParameterDescription accepted an OID count with no OIDs")
+	}
+	// The preallocation itself stays proportional to the payload.
+	if got := boundedCount(MaxShortCount, 2, 19); got != 0 {
+		t.Errorf("boundedCount = %d, want 0 for a payload that cannot hold one field", got)
+	}
+}
+
+// TestShortCountRejectsOverflow proves a list longer than the protocol's int16
+// count panics instead of wrapping to a smaller count.
+func TestShortCountRejectsOverflow(t *testing.T) {
+	if got := shortCount(MaxShortCount); got != MaxShortCount {
+		t.Errorf("shortCount(%d) = %d", MaxShortCount, got)
+	}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("shortCount accepted a length past the int16 limit")
+		}
+	}()
+	_ = shortCount(MaxShortCount + 1)
+}
+
+// TestDecodeCopyInResponseRejectsUnknownFormat pins the format byte contract.
 func TestDecodeCopyInResponseRejectsUnknownFormat(t *testing.T) {
 	if _, err := DecodeCopyInResponse([]byte{9, 0, 0}); err == nil {
 		t.Fatal("DecodeCopyInResponse accepted an unknown format")

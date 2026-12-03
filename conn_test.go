@@ -845,7 +845,7 @@ func TestNewConnectorValidatesConfiguration(t *testing.T) {
 	if snapshot.Network != networkTCP {
 		t.Errorf("network = %q, want tcp", snapshot.Network)
 	}
-	if snapshot.Database != "alice" {
+	if snapshot.Database != testUser {
 		t.Errorf("database = %q, want the user name", snapshot.Database)
 	}
 }

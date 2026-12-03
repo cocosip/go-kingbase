@@ -481,7 +481,10 @@ func (c *conn) resolveGeneratedColumn(ctx context.Context, target insertTarget) 
 			return "", fmt.Errorf("%w: read generated column: %w", ErrLastInsertIDUnavailable, err)
 		}
 		if values[0] == nil {
-			break
+			// attname is never NULL for a real attribute, so a NULL here means the
+			// row is unreadable: skip it rather than ending the scan and silently
+			// ignoring every later candidate.
+			continue
 		}
 		name := catalogString(values[0])
 		oid, err := catalogInt(values[1])
@@ -600,9 +603,23 @@ func (c *conn) planGeneratedInsert(ctx context.Context, query string) (string, s
 }
 
 // parseGeneratedIDValue converts the text-format generated ID and reports
-// int64 overflow explicitly.
+// int64 overflow explicitly. A numeric identity is rendered by the server with
+// its scale, so `1.00` is the integer 1; requiring bare digits would reject a
+// legal identity while a non-zero fraction still has no exact int64 value.
 func parseGeneratedIDValue(data []byte) (int64, error) {
-	value, err := strconv.ParseInt(string(data), 10, 64)
+	text := string(data)
+	integer := text
+	if dot := strings.IndexByte(text, '.'); dot >= 0 {
+		fraction := text[dot+1:]
+		if strings.Trim(fraction, "0") != "" {
+			return 0, fmt.Errorf("%w: generated ID %s is not an integer", ErrLastInsertIDUnavailable, text)
+		}
+		integer = text[:dot]
+		if integer == "" || integer == "-" || integer == "+" {
+			integer += "0"
+		}
+	}
+	value, err := strconv.ParseInt(integer, 10, 64)
 	if err != nil {
 		if errors.Is(err, strconv.ErrRange) {
 			return 0, ErrLastInsertIDOverflow

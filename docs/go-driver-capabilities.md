@@ -20,13 +20,13 @@ DSN parsing, bounded PG-wire framing, a scripted offline peer, the startup excha
 
 | ID | Capability | Priority | Verification | Notes | Impl | Offline | Live |
 |---|---|---|---|---|---|---|---|
-| F-101 | DSN parsing: URL and libpq forms | P0 | offline | spaces/quotes/backslashes/empty values | done | done | n/a |
+| F-101 | DSN parsing: URL and libpq forms | P0 | offline | spaces/quotes/backslashes/empty values; a URL authority carries one `host:port` per element, a query value keeps a literal `+`, and a programmatic `Config` receives the same defaults and validation as a DSN, with an unset `SSLMode` taking `require` rather than plaintext | done | done | n/a |
 | F-102 | Driver/runtime allowlist and validation | P0 | offline | Unknown driver keys fail; only listed runtime settings forwarded safely; explicit unsupported P2 options fail | done | done | n/a |
 | F-103 | Whole physical Connect timeout | P0 | both | Context/timeout covers DNS through identity, mode, catalog and idle validation; close partial sessions | done | done | accepted |
 | F-104 | `application_name` / `fallback_application_name` | P1 | live | verified application-name visibility per backend, not assumed PG SQL on MySQL | done | done | done |
 | F-105 | TCP keepalive | P2 | offline | OS-specific settings; explicit unsupported error until implemented | done | done | n/a |
 | F-106 | Multiple hosts and target_session_attrs | P2 | live | Separate opt-in target-selection policy; no protocol or port fallback | done | done | accepted |
-| F-107 | Environment-variable fallback (`KINGBASE_*`) | P2 | offline | explicit parameters win; names are case-insensitive | done | done | n/a |
+| F-107 | Environment-variable fallback (`KINGBASE_*`) | P2 | offline | explicit parameters win and are never re-read for a configuration the parser already produced, so the connector path cannot be overridden; names are case-insensitive and aliases that differ only in case are not a conflict | done | done | n/a |
 | F-108 | Parameter-name normalization | P0 | offline | lowercase + strip `_`, so `connect_timeout`/`connectTimeout` collapse; explicit aliases: `compatibility_mode` ← `compatible_mode`, `mode`, `database_mode` | done | done | n/a |
 | F-109 | Case-insensitive enum values | P0 | offline | `MYSQL` / `MySQL` / `mysql` equivalent | done | done | n/a |
 | F-110 | Values that keep their case | P0 | offline | `user`, `password`, `dbname`, paths, runtime parameter values are not folded | done | done | n/a |
@@ -34,7 +34,7 @@ DSN parsing, bounded PG-wire framing, a scripted offline peer, the startup excha
 | F-112 | Duplicate parameter semantics | P1 | offline | after folding, the last occurrence wins | done | done | n/a |
 | F-113 | Runtime/lexical parameter handling | P1 | both | Allowlist, exact values, safe backend configuration, refresh lexical context or retire | done | done | accepted |
 | F-114 | Missing `dbname` defaults to the user name | P1 | offline | libpq convention | done | done | n/a |
-| F-115 | Safe session reset before reuse | P0 | both | SessionResetter checkout timing; pinned Conn state; bounded reset, dirty/poisoned retirement, prepared-handle invalidation | done | done | accepted |
+| F-115 | Safe session reset before reuse | P0 | both | SessionResetter checkout timing; pinned Conn state; a cleanup ceiling of 5 seconds on top of the checkout context, dirty/poisoned retirement, prepared-handle invalidation | done | done | accepted |
 | F-116 | `Pinger` and `Validator` (connection liveness) | P0 | both | used by `db.Ping` and pool health checks | done | done | accepted |
 | F-117 | Client encoding | P0 | both | Initially UTF8/UTF-8 only; reject unimplemented encodings; never silently corrupt | done | done | accepted |
 

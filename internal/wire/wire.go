@@ -25,6 +25,11 @@ const (
 // request. PostgreSQL permits up to 1 GiB, so this is deliberately stricter.
 const MaxMessageSize = 64 << 20
 
+// MaxShortCount is the largest count a protocol int16 field can carry. A
+// parameter, format, column or OID list is counted in an int16, so a longer list
+// would wrap to a smaller number and desynchronize the peer.
+const MaxShortCount = 1<<15 - 1
+
 // MsgType is a backend message type byte.
 type MsgType byte
 

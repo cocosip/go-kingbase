@@ -429,13 +429,13 @@ func TestParseConfigTimeoutOverflow(t *testing.T) {
 }
 
 func TestParseConfigBoolValues(t *testing.T) {
-	for _, value := range []string{"yes", "true", "on", "1", "YES", "True"} {
+	for _, value := range []string{"yes", textTrue, "on", "1", "YES", "True"} {
 		cfg := mustParse(t, "binary_parameters="+value)
 		if !cfg.BinaryParameters {
 			t.Errorf("binary_parameters=%s parsed as false", value)
 		}
 	}
-	for _, value := range []string{"no", "false", "off", "0", "NO", "False"} {
+	for _, value := range []string{"no", textFalse, "off", "0", "NO", "False"} {
 		cfg := mustParse(t, "get_last_insert_id="+value)
 		if cfg.GetLastInsertID {
 			t.Errorf("get_last_insert_id=%s parsed as true", value)
@@ -487,6 +487,22 @@ func TestConfigKeepAlives(t *testing.T) {
 		if _, err := ParseConfig("user=alice dbname=tenant " + dsn); err == nil {
 			t.Errorf("ParseConfig(%q) succeeded, want error", dsn)
 		}
+	}
+
+	// An unset idle means the operating system default, which net.Dialer only
+	// honours for a negative value; passing zero would install Go's own
+	// 15-second probe interval instead.
+	unsetIdle := mustParse(t, "user=alice keepalives=1")
+	if got := unsetIdle.keepAliveInterval(); got != netDialerDefaultKeepAlive {
+		t.Errorf("keepAliveInterval without keepalives_idle = %v, want the OS default %v", got, netDialerDefaultKeepAlive)
+	}
+	disabled := mustParse(t, "user=alice keepalives=0")
+	if got := disabled.keepAliveInterval(); got >= 0 {
+		t.Errorf("keepAliveInterval with keepalives=0 = %v, want a negative value", got)
+	}
+	explicit := mustParse(t, "user=alice keepalives=1 keepalives_idle=30")
+	if got := explicit.keepAliveInterval(); got != 30*time.Second {
+		t.Errorf("keepAliveInterval with keepalives_idle=30 = %v, want 30s", got)
 	}
 }
 

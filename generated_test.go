@@ -444,6 +444,115 @@ func TestLastInsertIDOverflowPreservesRows(t *testing.T) {
 	}
 }
 
+// TestLastInsertIDNumericIdentityKeepsScale proves a numeric identity rendered
+// with its scale is read as the integer it is: the server writes `1.00`, and
+// requiring bare digits rejected a legal identity. A non-zero fraction still has
+// no exact int64 value and must not be rounded.
+func TestLastInsertIDNumericIdentityKeepsScale(t *testing.T) {
+	for _, testCase := range []struct {
+		name     string
+		captured string
+		want     int64
+		ok       bool
+	}{
+		{"scaled zeroes", "1.00", 1, true},
+		{"negative scaled", "-2.000", -2, true},
+		{"many zeroes", "7.000000", 7, true},
+		{"real fraction", "1.5", 0, false},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+				if !startupOK(peer) {
+					return
+				}
+				if !serveGeneratedMetadata(peer, [][5]string{{"id", "1700", "a", "", ""}}) {
+					return
+				}
+				if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+					return
+				}
+				if !sendGeneratedResult(peer, testCase.captured, "INSERT 0 1") {
+					return
+				}
+				waitTerminate(peer)
+			})
+			physical, err := connectPeer(t, srv, "get_last_insert_id=yes")
+			if err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			defer func() { _ = physical.Close() }()
+			result, err := physical.ExecContext(context.Background(), "INSERT INTO t VALUES (1)", nil)
+			if err != nil {
+				t.Fatalf("ExecContext: %v", err)
+			}
+			got, err := result.LastInsertId()
+			if testCase.ok {
+				if err != nil || got != testCase.want {
+					t.Fatalf("LastInsertId = %d, %v, want %d", got, err, testCase.want)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("LastInsertId = %d, want a rejection for a non-integral identity", got)
+			}
+		})
+	}
+}
+
+// TestLastInsertIDSkipsNullAttributeName proves an unreadable catalog row does
+// not end the scan: a NULL attname used to stop it, hiding every later candidate.
+func TestLastInsertIDSkipsNullAttributeName(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		// The first row's attname is SQL NULL; the real identity column follows.
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		if err := peer.RowDescription(generatedMetadataColumns()); err != nil {
+			peer.Errorf("RowDescription: %v", err)
+			return
+		}
+		if err := peer.DataRow([][]byte{nil, []byte("20"), []byte("a"), nil, nil}); err != nil {
+			peer.Errorf("DataRow(NULL attname): %v", err)
+			return
+		}
+		if err := peer.DataRow([][]byte{[]byte("id"), []byte("20"), []byte("a"), []byte(""), []byte("")}); err != nil {
+			peer.Errorf("DataRow(identity): %v", err)
+			return
+		}
+		if err := peer.CommandComplete("SELECT 2"); err != nil {
+			peer.Errorf("CommandComplete: %v", err)
+			return
+		}
+		if err := peer.ReadyForQuery(wire.StatusIdle); err != nil {
+			peer.Errorf("ReadyForQuery: %v", err)
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		if !sendGeneratedResult(peer, "5", "INSERT 0 1") {
+			return
+		}
+		waitTerminate(peer)
+	})
+
+	physical, err := connectPeer(t, srv, "get_last_insert_id=yes")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = physical.Close() }()
+	result, err := physical.ExecContext(context.Background(), "INSERT INTO t VALUES (1)", nil)
+	if err != nil {
+		t.Fatalf("ExecContext: %v", err)
+	}
+	if got, err := result.LastInsertId(); err != nil || got != 5 {
+		t.Fatalf("LastInsertId = %d, %v, want 5 from the row after the unreadable one", got, err)
+	}
+}
+
 func TestLastInsertIDRejectsMissingOrAmbiguousColumn(t *testing.T) {
 	cases := []struct {
 		name          string

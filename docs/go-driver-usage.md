@@ -68,7 +68,7 @@ no TLS fails until you pass `sslmode=disable`. The driver never falls back from 
 | `client_encoding` | `utf8` | `utf8` | only UTF8 is implemented, and it is verified against the server at connect |
 | `options` | startup options | — | passed as a startup parameter |
 | `search_path` | schema list | — | passed as a startup parameter |
-| `keepalives`, `keepalives_idle` | boolean, duration | `keepalives=true` | TCP keepalive tuning; `keepalives_interval`/`keepalives_count` are rejected (F-105) |
+| `keepalives`, `keepalives_idle` | boolean, duration | `keepalives=true` | TCP keepalive tuning; `keepalives_interval`/`keepalives_count` are rejected (F-105). An unset idle keeps the operating system default; `keepalives_idle=0` is not "the OS default" |
 | `target_session_attrs` | `any`, `read-write`, `read-only` | `any` | opt-in multi-host target selection |
 | `binary_parameters` | boolean | `false` | send parameters in binary form where the target type is known |
 | `disable_prepared_binary_result` | boolean | `false` | keep prepared results in text form |
@@ -100,7 +100,13 @@ if err != nil {
 db := sql.OpenDB(connector)
 ```
 
-`NewConnector` snapshots the configuration; changing `cfg` afterwards does not affect the pool.
+`NewConnector` snapshots the configuration; changing `cfg` afterwards does not affect the pool. It
+also applies the same defaults, environment fallback and validation as `ParseConfig`, so a
+hand-built `Config` needs only the values you actually chose: `Port` defaults to 54321, `Network` to
+`tcp`, `KeepAlives` to true, `ClientEncoding` to `utf8`, and an unset `SSLMode` to `require`. A
+value the caller set is never overwritten from the environment, so
+`NewConnector(ParseConfig(dsn))` behaves exactly like `sql.Open("kingbase", dsn)`. Plaintext
+must be requested explicitly with `kingbase.SSLDisable`.
 
 ## Compatibility modes
 
