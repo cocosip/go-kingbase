@@ -443,9 +443,29 @@ func TestCopyTextFramingEscapesDelimiterValue(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("Commit: %v", err)
 	}
-	// The value's own '|' is escaped; the field separator stays bare.
-	if want := "x\\|y|z\n"; payload.String() != want {
+	// The value's own '|' is escaped as octal; the field separator stays bare.
+	if want := "x\\174y|z\n"; payload.String() != want {
 		t.Fatalf("copy payload = %q, want %q", payload.String(), want)
+	}
+}
+
+// TestAppendCopyTextEscapesDelimiterBytes proves a delimiter is escaped as an
+// octal unit for bytes that a bare backslash would turn into another escape.
+func TestAppendCopyTextEscapesDelimiterBytes(t *testing.T) {
+	for _, tc := range []struct {
+		delimiter byte
+		in        string
+		want      string
+	}{
+		{'|', "a|b", `a\174b`},
+		{'1', "a1b", `a\061b`},
+		{'n', "anb", `a\156b`},
+		{'x', "axb", `a\170b`},
+		{'\\', "ab", "ab"},
+	} {
+		if got := string(appendCopyText(nil, []byte(tc.in), tc.delimiter)); got != tc.want {
+			t.Errorf("appendCopyText(%q, delimiter %q) = %q, want %q", tc.in, tc.delimiter, got, tc.want)
+		}
 	}
 }
 
@@ -524,6 +544,34 @@ func TestCopyTextFramingRejectsUnrepresentableOptions(t *testing.T) {
 	}
 	if _, err := copyTextFramingOption(`COPY t (a) FROM STDIN WITH (ENCODING 'UTF8')`); err != nil {
 		t.Errorf("copyTextFramingOption(UTF8): %v", err)
+	}
+}
+
+// TestCopyTextFramingReadsValuelessHeaderOptions proves the legacy and numeric
+// HEADER forms are read as the server reads them, so the driver still writes the
+// header line instead of letting the server consume the first data row.
+func TestCopyTextFramingReadsValuelessHeaderOptions(t *testing.T) {
+	for _, tc := range []struct {
+		query     string
+		header    bool
+		delimiter byte
+	}{
+		{`COPY t (a) FROM STDIN WITH (HEADER)`, true, '\t'},
+		{`COPY t (a) FROM STDIN WITH (HEADER 1)`, true, '\t'},
+		{`COPY t (a) FROM STDIN WITH (HEADER 0)`, false, '\t'},
+		{`COPY t (a) FROM STDIN HEADER`, true, '\t'},
+		{`COPY t (a) FROM STDIN CSV HEADER`, true, '\t'},
+		{`COPY t (a) FROM STDIN WITH (HEADER, DELIMITER '|')`, true, '|'},
+		{`COPY t (a) FROM STDIN HEADER DELIMITER '|'`, true, '|'},
+	} {
+		framing, err := copyTextFramingOption(tc.query)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.query, err)
+		}
+		if framing.header != tc.header || framing.delimiter != tc.delimiter {
+			t.Errorf("%s: framing = %+v, want header %v and delimiter %q",
+				tc.query, framing, tc.header, tc.delimiter)
+		}
 	}
 }
 

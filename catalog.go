@@ -85,7 +85,8 @@ const (
 // resolve returns the catalog entry for a type OID, following domains to their
 // base type so callers also see its length and kind. Broken or cyclic domain
 // links resolve to nothing so codecs fall back to the safe opaque
-// representation instead of guessing; display identity is still available.
+// representation instead of guessing, and the column then reports no database
+// type name either.
 func (c *typeCatalog) resolve(oid uint32) (typeInfo, bool) {
 	for depth := 0; depth < maxDomainDepth; depth++ {
 		info, found := c.byOID[oid]

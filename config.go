@@ -784,6 +784,9 @@ func (c *Config) applyBool(kind paramKind, value string) error {
 	switch kind {
 	case paramKeepalives:
 		c.KeepAlives = b
+		// A value from the environment is as explicit as a caller field: without
+		// this flag applyDefaults would force the documented default back on.
+		c.KeepAlivesSet = true
 	case paramBinaryParameters:
 		c.BinaryParameters = b
 	case paramDisablePreparedBinaryResult:

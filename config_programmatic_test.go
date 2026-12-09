@@ -113,7 +113,7 @@ func TestProgrammaticConfigFailsClosed(t *testing.T) {
 		},
 		{
 			name: "unix network with a tcp host",
-			cfg:  &Config{Network: networkUnix, Host: "127.0.0.1", Port: 5432, User: testUser, SSLMode: SSLDisable},
+			cfg:  &Config{Network: networkUnix, Host: testHost, Port: 5432, User: testUser, SSLMode: SSLDisable},
 			want: "network",
 		},
 		{
@@ -146,7 +146,7 @@ func TestProgrammaticHostsAreValidated(t *testing.T) {
 		name  string
 		hosts []string
 	}{
-		{name: "empty entry", hosts: []string{"", "127.0.0.1"}},
+		{name: "empty entry", hosts: []string{"", testHost}},
 		{name: "NUL entry", hosts: []string{"a\x00b"}},
 		{name: "whitespace entry", hosts: []string{"bad host"}},
 	} {
@@ -269,6 +269,22 @@ func TestNewConnectorRejectsNegativeConnectTimeout(t *testing.T) {
 	cfg := &Config{Host: "h", Port: 5432, User: "u", Database: "d", SSLMode: SSLDisable, ConnectTimeout: -1}
 	if _, err := NewConnector(cfg); err == nil || !strings.Contains(err.Error(), "connect_timeout") {
 		t.Fatalf("NewConnector = %v, want a connect_timeout rejection", err)
+	}
+}
+
+// TestEnvironmentKeepAlivesDisabled proves the environment fallback can turn
+// keepalives off for a hand-built configuration instead of having the documented
+// default forced back on.
+func TestEnvironmentKeepAlivesDisabled(t *testing.T) {
+	t.Setenv("KINGBASE_KEEPALIVES", "no")
+	connector, err := NewConnector(&Config{Host: "h", Port: 5432, User: "u", Database: "d", SSLMode: SSLDisable})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	got := connector.Config()
+	if got.KeepAlives || got.keepAliveInterval() != -1 {
+		t.Errorf("KeepAlives = %v (interval %v), want the environment's disabled setting",
+			got.KeepAlives, got.keepAliveInterval())
 	}
 }
 

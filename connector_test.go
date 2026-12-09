@@ -106,7 +106,7 @@ func TestConnectorRejectsNonPGWireBeforeDial(t *testing.T) {
 	} {
 		connector := newConnector(&Config{
 			User:         testUser,
-			Host:         "127.0.0.1",
+			Host:         testHost,
 			Port:         1,
 			WireProtocol: testCase.protocol,
 		})

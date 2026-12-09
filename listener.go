@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"sync"
 
@@ -21,8 +22,10 @@ type Notification struct {
 	PID     uint32
 }
 
-// ErrListenerClosed reports that the listener's session ended, after any
-// already-received notifications were drained.
+// ErrListenerClosed reports that Close ended the listener's session, after any
+// already-received notifications were drained. A session that ends on its own
+// (server disconnect, overflow or an unexpected message) reports that cause
+// instead, and the listener is unusable either way.
 var ErrListenerClosed = errors.New("kingbase: listener closed")
 
 // ErrNotificationGap reports that the bounded queue overflowed: messages were
@@ -63,6 +66,11 @@ func NewListener(ctx context.Context, cfg *Config, channels ...string) (*Listene
 	for i, channel := range channels {
 		if channel == "" {
 			return nil, fmt.Errorf("kingbase: empty channel name")
+		}
+		if strings.IndexByte(channel, 0) >= 0 {
+			// A NUL would truncate the quoted identifier on the wire, so the
+			// session would subscribe to a different channel than requested.
+			return nil, fmt.Errorf("kingbase: channel name contains a NUL byte")
 		}
 		quoted[i] = QuoteIdentifier(channel)
 	}

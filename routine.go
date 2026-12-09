@@ -40,7 +40,7 @@ func hasRoutineVerb(query string) bool {
 // one-component procedure path. Rewriting one to EXEC would turn a transaction
 // or maintenance command into a call of a same-named procedure.
 var routineStatementWords = map[string]bool{
-	"ABORT": true, "ANALYZE": true, "BEGIN": true, "CHECKPOINT": true,
+	"ABORT": true, "ANALYZE": true, "BEGIN": true, "CHECKPOINT": true, "CLUSTER": true,
 	"CLOSE": true, "COMMIT": true, "DISCARD": true, "END": true,
 	"LISTEN": true, "NOTIFY": true, "PREPARE": true, "RELEASE": true,
 	"RESET": true, "ROLLBACK": true, "SAVEPOINT": true, "SET": true,

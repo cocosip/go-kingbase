@@ -120,3 +120,37 @@ func TestDateStyleChangeRetiresConnection(t *testing.T) {
 		t.Error("connection was not retired after a date style change")
 	}
 }
+
+// TestEncodingChangeRetiresConnection proves a mid-session encoding change
+// retires the connection: the text decoders and the parameter writer both
+// assume UTF-8.
+func TestEncodingChangeRetiresConnection(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		if err := peer.WriteMessage(wire.MsgParameterStatus,
+			wire.EncodeParameterStatus(startupEncoding, "LATIN1")); err != nil {
+			peer.Errorf("ParameterStatus: %v", err)
+			return
+		}
+		_ = peer.CommandComplete("SET")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if _, err := physical.ExecContext(context.Background(), "SET client_encoding = 'LATIN1'", nil); err == nil ||
+		!strings.Contains(err.Error(), startupEncoding) {
+		t.Fatalf("Exec error = %v, want an unsupported client_encoding diagnostic", err)
+	}
+	if physical.netConn != nil {
+		t.Error("connection was not retired after an encoding change")
+	}
+}

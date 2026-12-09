@@ -304,7 +304,7 @@ func modeBinaryValue(codec modeCodec, data []byte) (driver.Value, bool) {
 			return strconv.FormatUint(binary.BigEndian.Uint64(data), 10), true
 		}
 	case modeCodecBytes:
-		return append([]byte(nil), data...), true
+		return binaryBytes(data), true
 	case modeCodecNString:
 		return string(data), true
 	case modeCodecBoolBit:
@@ -697,7 +697,7 @@ func binaryPGValue(name string, data []byte) (driver.Value, bool) {
 	case pgTypeText, pgTypeVarchar, pgTypeBpchar, pgTypeChar, pgTypeName, pgTypeUnknown:
 		return string(data), true
 	case pgTypeBytea:
-		return append([]byte(nil), data...), true
+		return binaryBytes(data), true
 	case pgTypeJSON, pgTypeXML:
 		return string(data), true
 	case pgTypeJSONB:

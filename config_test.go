@@ -12,6 +12,7 @@ const (
 	testUser            = "alice"
 	testDatabase        = "tenant"
 	testHostName        = "localhost"
+	testHost            = "127.0.0.1"
 	testWindows         = "windows"
 	testSearchPath      = "public"
 	testSeverity        = "ERROR"

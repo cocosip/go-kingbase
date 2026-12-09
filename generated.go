@@ -487,20 +487,21 @@ func (c *conn) resolveGeneratedColumn(ctx context.Context, target insertTarget) 
 			continue
 		}
 		name := catalogString(values[0])
-		oid, err := catalogInt(values[1])
+		oid, err := catalogOID(values[1])
 		if err != nil {
 			_ = rows.Close()
 			return "", fmt.Errorf("%w: invalid generated column type: %v", ErrLastInsertIDUnavailable, err)
 		}
 		identity := catalogString(values[2])
-		generated := catalogString(values[3])
 		defaultExpr := catalogString(values[4])
 		// attidentity is 'a'/'d' in PostgreSQL and 'i' for a SERIAL column on the
 		// measured MySQL-mode listener, so any non-empty marker means the server
-		// generates the value. A generated column ('s') and a sequence default
-		// reach the same conclusion.
-		if identity != "" || generated == "s" || isNextvalDefault(defaultExpr) {
-			candidates = append(candidates, generatedColumn{name: name, oid: uint32(oid)})
+		// generates the value. A sequence default reaches the same conclusion. A
+		// stored generated column (attgenerated = 's') is a computed expression,
+		// not an identity: its value is derived from the row, so it never
+		// identifies the inserted row and is not a candidate.
+		if identity != "" || isNextvalDefault(defaultExpr) {
+			candidates = append(candidates, generatedColumn{name: name, oid: oid})
 		}
 	}
 	if err := rows.Close(); err != nil {

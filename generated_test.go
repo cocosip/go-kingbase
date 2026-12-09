@@ -564,7 +564,8 @@ func TestLastInsertIDRejectsMissingOrAmbiguousColumn(t *testing.T) {
 		{"missing column", [][5]string{{testColumnName, "25", "", "", ""}}, true, true, "no generated"},
 		{"missing relation", nil, true, false, "does not exist"},
 		{"ambiguous", [][5]string{{"id", "20", "a", "", ""}, {"other", "23", "d", "", ""}}, false, false, "ambiguous"},
-		{"non integral", [][5]string{{testColumnName, "25", "", "s", ""}}, false, false, "no integral"},
+		{"non integral", [][5]string{{testColumnName, "25", "a", "", ""}}, false, false, "no integral"},
+		{"computed column", [][5]string{{testColumnName, "23", "", "s", ""}}, true, true, "no generated"},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {

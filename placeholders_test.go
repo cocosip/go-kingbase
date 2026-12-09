@@ -47,6 +47,12 @@ func TestPlanPlaceholders(t *testing.T) {
 			"SELECT 'a?b', \"c?\", E'e\\'?', $$?$$, $tag$?$tag$ -- ?\n/* ? /* ? */ */, $1",
 			1,
 		},
+		{
+			"line comment ends at carriage return",
+			"SELECT 1 -- note\rSELECT ?",
+			"SELECT 1 -- note\rSELECT $1",
+			1,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

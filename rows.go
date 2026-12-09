@@ -109,7 +109,7 @@ func typeDecoder(mode CompatibilityMode, schema, name string, format int16, loca
 			// Unverified binary layouts (macaddr, mode smalldatetime, ...) stay
 			// raw bytes; ponytail: add codecs when their wire layout is proven,
 			// and never guess a layout from the type name alone.
-			return append([]byte(nil), data...), nil
+			return binaryBytes(data), nil
 		}
 	}
 	if format != 0 {

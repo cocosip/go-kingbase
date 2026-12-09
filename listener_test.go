@@ -294,6 +294,16 @@ func TestListenerCloseDrainsQueued(t *testing.T) {
 	}
 }
 
+// TestListenerRejectsNULChannel proves a NUL in a channel name is refused
+// instead of truncating the quoted identifier on the wire.
+func TestListenerRejectsNULChannel(t *testing.T) {
+	cfg := &Config{Host: testHost, Port: 1, User: "u", SSLMode: SSLDisable}
+	if _, err := NewListener(context.Background(), cfg, "news\x00evil"); err == nil ||
+		!strings.Contains(err.Error(), "NUL") {
+		t.Fatalf("NewListener error = %v, want the NUL channel rejection", err)
+	}
+}
+
 func TestListenerEndsOnUnexpectedMessage(t *testing.T) {
 	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
 		if !startupOK(peer) {

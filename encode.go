@@ -336,12 +336,17 @@ func timestampParameter(name string, value driver.Value) ([]byte, bool, error) {
 		return nil, false, nil
 	}
 	// The wire carries an int64 of microseconds. UnixMicro wraps silently outside
-	// that range, so an unrepresentable instant is rejected here instead of being
-	// sent as a far-off timestamp.
+	// that range, so the instant that is actually encoded is rejected here instead
+	// of being sent as a far-off timestamp. A timestamp without time zone carries
+	// the caller's wall-clock fields, so that rendering is what must fit.
+	if name != pgTypeTimestamptz {
+		moment = time.Date(moment.Year(), moment.Month(), moment.Day(),
+			moment.Hour(), moment.Minute(), moment.Second(), moment.Nanosecond(), time.UTC)
+	}
 	if !representableTimestamp(moment) {
 		return nil, false, fmt.Errorf("kingbase: timestamp parameter %s overflows timestamp", moment)
 	}
-	micros := timestampParameterMicros(moment, name == pgTypeTimestamptz)
+	micros := moment.UTC().UnixMicro() - pgEpoch.UnixMicro()
 	return binary.BigEndian.AppendUint64(nil, uint64(micros)), true, nil
 }
 
@@ -358,17 +363,6 @@ func dateParameter(value driver.Value) ([]byte, bool, error) {
 		return nil, false, fmt.Errorf("kingbase: date parameter %s overflows date", moment)
 	}
 	return binary.BigEndian.AppendUint32(nil, uint32(int32(days))), true, nil
-}
-
-// timestampParameterMicros encodes a timestamp parameter as microseconds since
-// the PG epoch. A timestamp without time zone carries the caller's wall-clock
-// fields, so it is not converted through UTC; a timestamptz carries the instant.
-func timestampParameterMicros(moment time.Time, withTimeZone bool) int64 {
-	if !withTimeZone {
-		moment = time.Date(moment.Year(), moment.Month(), moment.Day(),
-			moment.Hour(), moment.Minute(), moment.Second(), moment.Nanosecond(), time.UTC)
-	}
-	return moment.UTC().UnixMicro() - pgEpoch.UnixMicro()
 }
 
 // timestampBounds are the outermost instants whose distance from the PG epoch

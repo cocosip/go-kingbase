@@ -72,7 +72,7 @@ no TLS fails until you pass `sslmode=disable`. The driver never falls back from 
 | `target_session_attrs` | `any`, `read-write`, `read-only` | `any` | opt-in multi-host target selection |
 | `binary_parameters` | boolean | `false` | send parameters in binary form where the target type is known |
 | `disable_prepared_binary_result` | boolean | `false` | keep prepared results in text form |
-| `get_last_insert_id` | boolean | `false` | generated-ID capture in every compatibility mode; alias `get_auto_increment_id`. While enabled, an `INSERT` whose target has no verifiable generated column is rejected before it is sent, so the option is for workloads whose inserts do return an ID |
+| `get_last_insert_id` | boolean | `false` | generated-ID capture in every compatibility mode; alias `get_auto_increment_id`. The captured column is a catalog-verified identity or sequence-generated integral column; a stored computed column is derived from the row and is not one. While enabled, an `INSERT` whose target has no verifiable generated column is rejected before it is sent, so the option is for workloads whose inserts do return an ID |
 
 Unknown parameters fail at `sql.Open` instead of being ignored. The same names can come from the
 environment with a `KINGBASE_` prefix (`KINGBASE_HOST`, `KINGBASE_PASSWORD`,
@@ -129,7 +129,7 @@ reported mode; a conflict fails the connection instead of silently rewriting sta
 
 ## Batches
 
-One `Query` string may carry several statements. The rows belong to the last statement that returns
+One `Query` string may carry several statements. The rows belong to the first statement that returns
 a result set: a leading `SET`, `BEGIN` or DDL statement completes without columns and does not end
 the result. `Exec` reports the final command tag.
 
@@ -208,8 +208,9 @@ is sent.
 
 When the driver frames the rows itself (no explicit `FORMAT`), it honours the statement's own
 framing options and fails closed where it cannot: a `DELIMITER` byte inside a value is escaped, a
-value equal to the declared `NULL` marker is rejected instead of importing as NULL, `DELIMITER`
-cannot be a backslash or a line break, and `ENCODING` must be UTF8.
+field that would be read as the declared `NULL` marker (the server compares the raw field text) is
+rejected instead of importing as NULL, `DELIMITER` cannot be a backslash or a line break, and
+`ENCODING` must be UTF8.
 
 Export runs through `Query`:
 

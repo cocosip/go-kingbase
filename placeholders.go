@@ -318,7 +318,10 @@ func literalSpan(profile modeProfile, query string, i int) (int, bool) {
 		return skipQuoted(query, i, false), true
 	case '-':
 		if i+1 < len(query) && query[i+1] == '-' {
-			if end := strings.IndexByte(query[i:], '\n'); end >= 0 {
+			// A line comment ends at a newline or a carriage return, as the
+			// server's lexer does; stopping only at '\n' would treat the rest
+			// of a CR-terminated statement as comment text.
+			if end := strings.IndexAny(query[i:], "\n\r"); end >= 0 {
 				return i + end, true
 			}
 			return len(query), true

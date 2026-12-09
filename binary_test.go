@@ -420,6 +420,46 @@ func TestBinaryTimestampParameterRejectsOverflow(t *testing.T) {
 	}
 }
 
+// TestBinaryEmptyValueIsNotNil proves a zero-length binary value stays a
+// non-nil slice, so it is distinguishable from SQL NULL in every decoder path.
+func TestBinaryEmptyValueIsNotNil(t *testing.T) {
+	byteaDecoder := typeDecoder(ModePG, "pg_catalog", "bytea", 1, nil)
+	bytea, err := byteaDecoder(nil)
+	if err != nil {
+		t.Fatalf("bytea decoder: %v", err)
+	}
+	modeValue, ok := binaryValue(ModeSQLServer, schemaSys, sysTypeBinary, nil)
+	if !ok {
+		t.Fatal("binaryValue did not decode an empty sys binary value")
+	}
+	for _, testCase := range []struct {
+		name  string
+		value driver.Value
+	}{
+		{"bytea", bytea},
+		{"mode bytes", modeValue},
+		{"opaque binary", decodeValue(1, nil)},
+	} {
+		bytes, ok := testCase.value.([]byte)
+		if !ok || bytes == nil || len(bytes) != 0 {
+			t.Errorf("%s: empty binary value = %#v, want a non-nil empty []byte", testCase.name, testCase.value)
+		}
+	}
+}
+
+// TestBinaryTimestampParameterChecksEncodedWallClock proves the overflow guard
+// checks the wall clock a timestamp without time zone actually encodes: a value
+// near the upper bound whose instant fits but whose local fields do not is
+// rejected instead of wrapping.
+func TestBinaryTimestampParameterChecksEncodedWallClock(t *testing.T) {
+	inside := maxTimestampInstant.Add(-time.Hour)
+	shifted := inside.In(time.FixedZone("plus14", 14*60*60))
+	if _, _, err := timestampParameter(pgTypeTimestamp, shifted); err == nil ||
+		!strings.Contains(err.Error(), "overflows timestamp") {
+		t.Fatalf("timestampParameter = %v, want a timestamp overflow error", err)
+	}
+}
+
 // TestBinaryDateParameterUsesWallClock proves a date parameter keeps the
 // caller's calendar date instead of the UTC date of the same instant.
 func TestBinaryDateParameterUsesWallClock(t *testing.T) {

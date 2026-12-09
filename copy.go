@@ -507,6 +507,17 @@ func copyTextFramingOption(query string) (copyTextFraming, error) {
 func walkCopyOptions(clause string, visit func(option, value string) bool) {
 	option := ""
 	depth := 0
+	// flush ends a pending option whose value was omitted: the legacy syntax
+	// spells a true option as a bare word and `WITH (HEADER)` has no value at
+	// all, and the server reads both as true.
+	flush := func() bool {
+		if option == "" {
+			return true
+		}
+		value := option
+		option = ""
+		return visit(value, "true")
+	}
 	for i := 0; i < len(clause); {
 		c := clause[i]
 		if end, ok := copyCommentSpan(clause, i); ok {
@@ -531,28 +542,79 @@ func walkCopyOptions(clause string, visit func(option, value string) bool) {
 				i++
 			}
 		case c == '(' || c == ')' || (c == ',' && depth > 0):
+			if c != '(' && !flush() {
+				return
+			}
 			depth = copyClauseSeparator(c, depth)
 			option = ""
 			i++
 		case isIdentifierStart(c):
-			end := identifierEnd(clause, i)
-			word := strings.ToLower(clause[i:end])
-			i = end
-			if option == "" && copyOptionIntroducer(word) {
-				continue
-			}
-			if option == "" {
-				option = word
-				continue
-			}
-			if !visit(option, word) {
+			next, ok := walkCopyOptionWord(clause, i, &option, visit)
+			if !ok {
 				return
 			}
-			option = ""
+			i = next
 		default:
+			if option != "" && c >= '0' && c <= '9' {
+				value, end := copyOptionNumber(clause, i)
+				if !visit(option, value) {
+					return
+				}
+				option = ""
+				i = end
+				continue
+			}
 			i++
 		}
 	}
+	flush()
+}
+
+// walkCopyOptionWord consumes one identifier token of an option clause and
+// returns the next index. A keyword that opens the list is dropped, a keyword
+// that names an option after a valueless option completes that option as true
+// (the legacy `HEADER DELIMITER '|'` form), and any other word is the pending
+// option's value.
+func walkCopyOptionWord(clause string, i int, option *string, visit func(option, value string) bool) (int, bool) {
+	end := identifierEnd(clause, i)
+	word := strings.ToLower(clause[i:end])
+	if *option == "" {
+		if !copyOptionIntroducer(word) {
+			*option = word
+		}
+		return end, true
+	}
+	if copyOptionName(word) {
+		if !visit(*option, "true") {
+			return end, false
+		}
+		*option = word
+		return end, true
+	}
+	if !visit(*option, word) {
+		return end, false
+	}
+	*option = ""
+	return end, true
+}
+
+// copyOptionNumber reads a decimal option value, so `HEADER 1` is not skipped.
+func copyOptionNumber(clause string, i int) (string, int) {
+	end := i
+	for end < len(clause) && clause[end] >= '0' && clause[end] <= '9' {
+		end++
+	}
+	return clause[i:end], end
+}
+
+// copyOptionName reports whether word introduces an option, so a valueless
+// option in front of it is complete.
+func copyOptionName(word string) bool {
+	switch word {
+	case "delimiter", "null", "header", "format", "encoding", "on_error", "freeze":
+		return true
+	}
+	return false
 }
 
 // copyCommentSpan returns the end of a comment starting at i, if one does.
@@ -1561,7 +1623,10 @@ func appendCopyValue(buf []byte, nullMarker string, delimiter byte, value driver
 
 // appendCopyText escapes backslash, newline, carriage return and tab, which are
 // the COPY text-format metacharacters, plus the statement's delimiter so a value
-// can never end its field early.
+// can never end its field early. The delimiter takes an octal escape: a
+// backslash followed by the delimiter itself is special for some bytes (n, r,
+// t, b, f, v, x and the octal digits), while the server consumes an octal
+// escape unit without testing its digits against the delimiter.
 func appendCopyText(buf, text []byte, delimiter byte) []byte {
 	for _, c := range text {
 		switch c {
@@ -1575,7 +1640,8 @@ func appendCopyText(buf, text []byte, delimiter byte) []byte {
 			buf = append(buf, '\\', 't')
 		default:
 			if c == delimiter {
-				buf = append(buf, '\\')
+				buf = append(buf, '\\', '0'+((c>>6)&7), '0'+((c>>3)&7), '0'+(c&7))
+				continue
 			}
 			buf = append(buf, c)
 		}

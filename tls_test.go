@@ -168,7 +168,7 @@ func dsnForPeer(t *testing.T, srv *testpeer.Server, extra string) string {
 func TestTLSModes(t *testing.T) {
 	ca := newTestCA(t)
 	otherCA := newTestCA(t)
-	certPEM, keyPEM := ca.issue(t, []string{testHostName}, []net.IP{net.ParseIP("127.0.0.1")})
+	certPEM, keyPEM := ca.issue(t, []string{testHostName}, []net.IP{net.ParseIP(testHost)})
 	serverConfig := tlsConfigFor(t, certPEM, keyPEM)
 	rootPath := writeTempFile(t, "ca.pem", ca.pem, 0o644)
 	otherRootPath := writeTempFile(t, "other-ca.pem", otherCA.pem, 0o644)

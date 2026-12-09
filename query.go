@@ -262,6 +262,12 @@ func (c *conn) handleAsync(typ wire.MsgType, payload []byte) (bool, error) {
 				return true, err
 			}
 		}
+		// The text decoders and the parameter writer both assume UTF-8, so a
+		// mid-session encoding change retires the connection like the startup
+		// check would have refused it.
+		if strings.EqualFold(name, startupEncoding) && !isUTF8(value) {
+			return true, fmt.Errorf("kingbase: server client_encoding %s is not supported (only UTF8)", boundedValue(value))
+		}
 		// The text date decoders understand ISO layouts only, so a mid-session
 		// style change retires the connection like a literal-mode change.
 		if strings.EqualFold(name, dateStyleParameter) {

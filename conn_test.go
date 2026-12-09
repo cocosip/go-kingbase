@@ -283,6 +283,24 @@ func TestConnectAcceptsISODateStyle(t *testing.T) {
 	_ = physical.Close()
 }
 
+// TestConnectRequiresAuthentication proves a startup exchange that never sends
+// AuthenticationOk is refused instead of publishing an unauthenticated session.
+func TestConnectRequiresAuthentication(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if _, err := peer.ReadStartup(); err != nil {
+			return
+		}
+		_ = peer.WriteMessage(wire.MsgParameterStatus, wire.EncodeParameterStatus(startupEncoding, encodingUTF8))
+		_ = peer.WriteMessage(wire.MsgBackendKeyData, wire.EncodeBackendKeyData(1, 2))
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+	})
+
+	_, err := connectPeer(t, srv, "")
+	if err == nil || !strings.Contains(err.Error(), "without authenticating") {
+		t.Fatalf("Connect error = %v, want the missing-authentication error", err)
+	}
+}
+
 func TestConnectContextDeadline(t *testing.T) {
 	// Auth succeeds, then initialization stalls: the caller deadline must
 	// bound the whole connect and close the partial connection.
@@ -546,7 +564,7 @@ func TestConnectUnixSocket(t *testing.T) {
 }
 
 func TestConnectCancelledContext(t *testing.T) {
-	connector := &Connector{cfg: &Config{User: "u", Host: "127.0.0.1", Port: 1, Network: networkTCP}}
+	connector := &Connector{cfg: &Config{User: "u", Host: testHost, Port: 1, Network: networkTCP}}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, err := connector.Connect(ctx)
@@ -845,7 +863,7 @@ func TestNewConnectorValidatesConfiguration(t *testing.T) {
 	base := func() *Config {
 		return &Config{
 			Network:           networkTCP,
-			Host:              "127.0.0.1",
+			Host:              testHost,
 			Port:              defaultPort,
 			User:              testUser,
 			Database:          "tenant",
@@ -904,6 +922,9 @@ func TestSessionParametersAreBounded(t *testing.T) {
 	}
 	if err := c.setParameter("big", strings.Repeat("x", maxSessionParameterBytes+1)); err == nil {
 		t.Error("setParameter accepted a value past the size cap")
+	}
+	if err := c.setParameter(strings.Repeat("n", maxSessionParameterNameBytes+1), "v"); err == nil {
+		t.Error("setParameter accepted a name past the size cap")
 	}
 }
 

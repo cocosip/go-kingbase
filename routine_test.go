@@ -44,6 +44,7 @@ func TestRewriteRoutineLeavesUnsafeOrExplicitStatements(t *testing.T) {
 		"exec dbo.proc",
 		"EXECUTE dbo.proc",
 		"CALL proc",
+		"CLUSTER",
 		"SELECT 1",
 		"proc @p = 1",
 		"proc()",

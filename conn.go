@@ -44,11 +44,14 @@ type conn struct {
 	identityCause    string
 	backendPID       uint32
 	backendSecret    uint32
-	txStatus         byte
-	catalog          *typeCatalog
-	catalogStatus    CatalogStatus
-	catalogCause     string
-	nextStmtID       int
+	// authenticated records that the server accepted the startup credentials.
+	// A connection that never saw AuthenticationOk is not published.
+	authenticated bool
+	txStatus      byte
+	catalog       *typeCatalog
+	catalogStatus CatalogStatus
+	catalogCause  string
+	nextStmtID    int
 	// commandSent records that a request was written, so a later failure is
 	// execution-uncertain rather than safely retryable.
 	commandSent bool
@@ -89,6 +92,9 @@ const sessionTimeZoneParameter = "TimeZone"
 const (
 	maxSessionParameters     = 256
 	maxSessionParameterBytes = 1 << 20
+	// maxSessionParameterNameBytes bounds a ParameterStatus name: server GUC
+	// names are far shorter, so a longer one is malformed or hostile.
+	maxSessionParameterNameBytes = 64
 )
 
 // parameter returns one server-reported session setting.
@@ -104,6 +110,9 @@ func (c *conn) parameter(name string) (string, bool) {
 func (c *conn) setParameter(name, value string) error {
 	c.paramsMu.Lock()
 	defer c.paramsMu.Unlock()
+	if len(name) > maxSessionParameterNameBytes {
+		return fmt.Errorf("kingbase: server reported a %d-byte session parameter name", len(name))
+	}
 	if _, exists := c.params[name]; !exists && len(c.params) >= maxSessionParameters {
 		return fmt.Errorf("kingbase: server reported more than %d session parameters", maxSessionParameters)
 	}
@@ -190,6 +199,9 @@ func (c *conn) handshake() error {
 		case wire.MsgErrorResponse:
 			return serverError(payload)
 		case wire.MsgReadyForQuery:
+			if !c.authenticated {
+				return fmt.Errorf("kingbase: server completed startup without authenticating the session")
+			}
 			if err := c.setTxStatus(payload); err != nil {
 				return err
 			}
@@ -209,6 +221,7 @@ func (c *conn) handleAuthentication(payload []byte) error {
 	}
 	switch request.Code {
 	case wire.AuthOK:
+		c.authenticated = true
 		return nil
 	case wire.AuthCleartext:
 		if c.cfg.Password == "" {
