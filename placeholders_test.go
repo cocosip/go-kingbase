@@ -506,3 +506,177 @@ func TestPrepareRewritesNamedPlaceholders(t *testing.T) {
 		t.Fatal("PrepareContext returned a nil statement")
 	}
 }
+
+// TestPlanPlaceholdersRejectsMixedOrder covers each mixed-style rejection from
+// the parse state that reaches it: the second style appears after the first.
+func TestPlanPlaceholdersRejectsMixedOrder(t *testing.T) {
+	cases := []struct {
+		name  string
+		query string
+		want  string
+	}{
+		{"question then colon", "SELECT ? , :id", "mixed"},
+		{"question then at", "SELECT ? , @id", "mixed"},
+		{"at then colon", "SELECT @id, :other", "mixed @ and :"},
+		{"colon then at", "SELECT :id, @other", "mixed @ and :"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := planPlaceholders(pgModeProfile, tc.query); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("planPlaceholders(%q) = %v, want %q", tc.query, err, tc.want)
+			}
+		})
+	}
+}
+
+// TestPlanPlaceholdersLiteralSpansToEnd covers the comment and dollar-quote
+// spans that run to the end of the statement.
+func TestPlanPlaceholdersLiteralSpansToEnd(t *testing.T) {
+	cases := []struct {
+		name  string
+		query string
+	}{
+		{"line comment at end", "SELECT 1 -- ?"},
+		{"unterminated block comment", "SELECT /* ?"},
+		{"unterminated dollar quote", "SELECT $tag$ ?"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := planPlaceholders(pgModeProfile, tc.query)
+			if err != nil {
+				t.Fatalf("planPlaceholders: %v", err)
+			}
+			if plan.query != tc.query || plan.args != 0 {
+				t.Fatalf("plan = %q args %d, want the statement untouched with no argument", plan.query, plan.args)
+			}
+		})
+	}
+}
+
+// TestPlanPlaceholdersBracketIdentifiers covers SQLServer bracket quoting,
+// including the doubled ]] escape and an unterminated identifier.
+func TestPlanPlaceholdersBracketIdentifiers(t *testing.T) {
+	cases := []struct {
+		name  string
+		query string
+		want  string
+		args  int
+	}{
+		{"escaped bracket", "SELECT [a]]b], ?", "SELECT [a]]b], $1", 1},
+		{"unterminated bracket", "SELECT [a, ?", "SELECT [a, ?", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := planPlaceholders(sqlserverModeProfile, tc.query)
+			if err != nil {
+				t.Fatalf("planPlaceholders: %v", err)
+			}
+			if plan.query != tc.want || plan.args != tc.args {
+				t.Fatalf("plan = %q args %d, want %q args %d", plan.query, plan.args, tc.want, tc.args)
+			}
+		})
+	}
+}
+
+// TestCastTargetRejectsIncompleteQualifications covers every prefix that is not
+// a plain two-part identifier.
+func TestCastTargetRejectsIncompleteQualifications(t *testing.T) {
+	cases := []struct {
+		name  string
+		query string
+		start int
+	}{
+		{"missing type", "$1::", 2},
+		{"non-identifier type", "$1::1", 2},
+		{"missing second part", "$1::pg_catalog.", 2},
+		{"non-identifier second part", "$1::pg_catalog.1", 2},
+		{"plain alias", "$1 alias", 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if target, ok := castTarget(tc.query, tc.start); ok {
+				t.Fatalf("castTarget(%q) = %v, want no target", tc.query, target)
+			}
+		})
+	}
+}
+
+// TestTargetCollectorSkipsDisabledIndex proves a repeated placeholder whose
+// casts disagreed never regains a guessed target.
+func TestTargetCollectorSkipsDisabledIndex(t *testing.T) {
+	collector := targetCollector{disabled: map[int]bool{1: true}}
+	collector.add("$1::pg_catalog.int4", 1, 2)
+	if collector.refs != nil {
+		t.Errorf("refs = %v, want no target for a disabled index", collector.refs)
+	}
+}
+
+// TestBindValuesPassThrough covers the unverified pass-through contract: names
+// are rejected, ordinals must stay sequential and values are copied.
+func TestBindValuesPassThrough(t *testing.T) {
+	plan := placeholderPlan{args: -1}
+	values, err := plan.bindValues([]driver.NamedValue{
+		{Ordinal: 1, Value: int64(7)},
+		{Ordinal: 2, Value: "x"},
+	})
+	if err != nil {
+		t.Fatalf("bindValues: %v", err)
+	}
+	if len(values) != 2 || values[0] != int64(7) || values[1] != "x" {
+		t.Fatalf("values = %#v, want the argument values in order", values)
+	}
+	for _, tc := range []struct {
+		name string
+		args []driver.NamedValue
+		want string
+	}{
+		{"named", []driver.NamedValue{{Name: "id", Value: int64(1)}}, "pass-through"},
+		{"ordinal", []driver.NamedValue{{Ordinal: 2, Value: int64(1)}}, "invalid parameter ordinal"},
+	} {
+		if _, err := plan.bindValues(tc.args); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: bindValues = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+// TestBindValuesPositionalRejectsNamedAndBadOrdinal covers the positional
+// contract's two malformed argument forms.
+func TestBindValuesPositionalRejectsNamedAndBadOrdinal(t *testing.T) {
+	plan := placeholderPlan{args: 1}
+	for _, tc := range []struct {
+		name string
+		args []driver.NamedValue
+		want string
+	}{
+		{"named", []driver.NamedValue{{Name: "id", Value: int64(1)}}, "positional placeholders"},
+		{"ordinal", []driver.NamedValue{{Ordinal: 2, Value: int64(1)}}, "invalid parameter ordinal"},
+	} {
+		if _, err := plan.bindValues(tc.args); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: bindValues = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+// TestNamedPlaceholderStartAtBeginning proves a bind at byte zero is a named
+// placeholder, not a slice or index expression.
+func TestNamedPlaceholderStartAtBeginning(t *testing.T) {
+	if !namedPlaceholderStart(":id", 0) {
+		t.Error("namedPlaceholderStart(:id, 0) = false, want a named bind")
+	}
+	if namedPlaceholderStart("a:id", 1) {
+		t.Error("namedPlaceholderStart inside an identifier = true, want no bind")
+	}
+}
+
+// TestRewriteParametersUnverifiedModePassesThrough proves a mode without a
+// verified profile never fabricates a placeholder count.
+func TestRewriteParametersUnverifiedModePassesThrough(t *testing.T) {
+	connection := &conn{mode: CompatibilityMode(200)}
+	plan, err := connection.rewriteParameters("SELECT ?, :id")
+	if err != nil {
+		t.Fatalf("rewriteParameters: %v", err)
+	}
+	if plan.query != "SELECT ?, :id" || plan.args != -1 {
+		t.Fatalf("plan = %q args %d, want the statement unchanged with an unknown count", plan.query, plan.args)
+	}
+}

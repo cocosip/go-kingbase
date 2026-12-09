@@ -17,6 +17,14 @@ func inetPayload(family, bits, isCIDR byte, address net.IP) []byte {
 	return append(data, address...)
 }
 
+// TestInetValueAdapterRejectsMalformed pins the driver.Value adapter: a
+// malformed layout reports no value instead of an empty address.
+func TestInetValueAdapterRejectsMalformed(t *testing.T) {
+	if value, ok := inetValue(pgTypeInet, nil); ok || value != nil {
+		t.Fatalf("inetValue(nil) = %#v, %v; want no value", value, ok)
+	}
+}
+
 func TestInetBinaryMatchesText(t *testing.T) {
 	ipv4 := net.ParseIP("192.0.2.1").To4()
 	ipv6 := net.ParseIP("2001:db8::1").To16()

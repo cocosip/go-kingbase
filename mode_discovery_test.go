@@ -376,5 +376,205 @@ func TestModeDiscoveryQueryProvenanceProfile(t *testing.T) {
 	_ = rows.Close()
 }
 
+// routineCovSettingsColumns is the two-column pg_settings shape the probe reads.
+func routineCovSettingsColumns() []wire.ColumnDescription {
+	return []wire.ColumnDescription{
+		{Name: testColumnName, TypeOID: 25, TypeLen: -1, TypeMod: -1, Format: 0},
+		{Name: "setting", TypeOID: 25, TypeLen: -1, TypeMod: -1, Format: 0},
+	}
+}
+
+// routineCovServeSettings answers the pg_settings candidate with the given rows.
+func routineCovServeSettings(peer *testpeer.Conn) bool {
+	if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+		return false
+	}
+	if err := peer.RowDescription(routineCovSettingsColumns()); err != nil {
+		return false
+	}
+
+	_ = peer.CommandComplete("SELECT")
+	return peer.ReadyForQuery(wire.StatusIdle) == nil
+}
+
+// routineCovServeShowDescription answers the SHOW candidate with one text column.
+func routineCovServeShowDescription(peer *testpeer.Conn) bool {
+	if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+		return false
+	}
+	return peer.RowDescription([]wire.ColumnDescription{
+		{Name: testDatabaseMode, TypeOID: 25, TypeLen: -1, TypeMod: -1, Format: 0},
+	}) == nil
+}
+
+// routineCovStartProbe starts a peer that disables the automatic mode report so
+// the script owns the discovery chain.
+func routineCovStartProbe(t *testing.T, script func(peer *testpeer.Conn)) *testpeer.Server {
+	t.Helper()
+	return testpeer.Start(t, func(peer *testpeer.Conn) {
+		peer.SetModeReport("")
+		if _, err := peer.ReadStartup(); err != nil {
+			return
+		}
+		if err := peer.StartupOK(nil); err != nil {
+			return
+		}
+		script(peer)
+	})
+}
+
+func TestModeProbeSettingsReadError(t *testing.T) {
+	srv := routineCovStartProbe(t, func(peer *testpeer.Conn) {
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.RowDescription(routineCovSettingsColumns())
+		_ = peer.ErrorResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: testSeverityFatal},
+			wire.ErrorField{Code: wire.ErrorCode, Value: "57014"},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: "canceling statement"},
+		)
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+	})
+	_, err := connectPeer(t, srv, "")
+	if err == nil || !strings.Contains(err.Error(), "read pg_settings") {
+		t.Fatalf("Connect = %v, want the retained pg_settings read failure", err)
+	}
+}
+
+func TestModeProbeSettingsCloseError(t *testing.T) {
+	srv := routineCovStartProbe(t, func(peer *testpeer.Conn) {
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.RowDescription(routineCovSettingsColumns())
+		_ = peer.DataRow([][]byte{[]byte(testDatabaseMode), []byte(pgModeProfile.name)})
+		_ = peer.CommandComplete("SELECT 1")
+		// The pending result set makes the read end at io.EOF, so the failure
+		// below surfaces from Close.
+		_ = peer.RowDescription(routineCovSettingsColumns())
+		_ = peer.ErrorResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: testSeverityFatal},
+			wire.ErrorField{Code: wire.ErrorCode, Value: "57014"},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: "canceling statement"},
+		)
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+	})
+	_, err := connectPeer(t, srv, "")
+	if err == nil || !strings.Contains(err.Error(), "mode discovery") {
+		t.Fatalf("Connect = %v, want the close failure", err)
+	}
+}
+
+func TestModeProbeShowPermissionError(t *testing.T) {
+	srv := routineCovStartProbe(t, func(peer *testpeer.Conn) {
+		if !routineCovServeSettings(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.ErrorResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: testSeverityFatal},
+			wire.ErrorField{Code: wire.ErrorCode, Value: "42501"},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: "permission denied for table pg_settings"},
+		)
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+	})
+	_, err := connectPeer(t, srv, "")
+	if err == nil || !strings.Contains(err.Error(), "mode discovery") ||
+		!strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("Connect = %v, want the retained SHOW permission failure", err)
+	}
+}
+
+func TestModeProbeShowReadError(t *testing.T) {
+	srv := routineCovStartProbe(t, func(peer *testpeer.Conn) {
+		if !routineCovServeSettings(peer) || !routineCovServeShowDescription(peer) {
+			return
+		}
+		_ = peer.ErrorResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: testSeverityFatal},
+			wire.ErrorField{Code: wire.ErrorCode, Value: "57014"},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: "canceling statement"},
+		)
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+	})
+	_, err := connectPeer(t, srv, "")
+	if err == nil || !strings.Contains(err.Error(), "read database_mode") {
+		t.Fatalf("Connect = %v, want the retained SHOW read failure", err)
+	}
+}
+
+func TestModeProbeShowNoRows(t *testing.T) {
+	srv := routineCovStartProbe(t, func(peer *testpeer.Conn) {
+		if !routineCovServeSettings(peer) || !routineCovServeShowDescription(peer) {
+			return
+		}
+		_ = peer.CommandComplete("SHOW")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+	})
+	_, err := connectPeer(t, srv, "")
+	if err == nil || !strings.Contains(err.Error(), "no rows") ||
+		!strings.Contains(err.Error(), "compatibilityMode") {
+		t.Fatalf("Connect = %v, want an unavailable-probe request for an explicit mode", err)
+	}
+}
+
+func TestModeProbeShowUnexpectedType(t *testing.T) {
+	srv := routineCovStartProbe(t, func(peer *testpeer.Conn) {
+		if !routineCovServeSettings(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.RowDescription([]wire.ColumnDescription{
+			{Name: testDatabaseMode, TypeOID: 16, TypeLen: 1, TypeMod: -1, Format: 1},
+		})
+		_ = peer.DataRow([][]byte{{1}})
+		_ = peer.CommandComplete("SHOW")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+	})
+	_, err := connectPeer(t, srv, "")
+	if err == nil || !strings.Contains(err.Error(), "unexpected type") {
+		t.Fatalf("Connect = %v, want an unexpected-type failure", err)
+	}
+}
+
+func TestModeProbeShowCloseError(t *testing.T) {
+	srv := routineCovStartProbe(t, func(peer *testpeer.Conn) {
+		if !routineCovServeSettings(peer) || !routineCovServeShowDescription(peer) {
+			return
+		}
+		_ = peer.DataRow([][]byte{[]byte(pgModeProfile.name)})
+		_ = peer.ErrorResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: testSeverityFatal},
+			wire.ErrorField{Code: wire.ErrorCode, Value: "57014"},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: "canceling statement"},
+		)
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+	})
+	_, err := connectPeer(t, srv, "")
+	if err == nil || !strings.Contains(err.Error(), "mode discovery") {
+		t.Fatalf("Connect = %v, want the close failure", err)
+	}
+}
+
+func TestModeProbeShowUnknownValue(t *testing.T) {
+	srv := routineCovStartProbe(t, func(peer *testpeer.Conn) {
+		if !routineCovServeSettings(peer) || !routineCovServeShowDescription(peer) {
+			return
+		}
+		_ = peer.DataRow([][]byte{[]byte("weird")})
+		_ = peer.CommandComplete("SHOW")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+	})
+	_, err := connectPeer(t, srv, "")
+	if err == nil || !strings.Contains(err.Error(), "unknown database_mode") {
+		t.Fatalf("Connect = %v, want a malformed SHOW report", err)
+	}
+}
+
 // testDatabaseMode is the startup/discovery setting name shared by these tests.
 const testDatabaseMode = "database_mode"

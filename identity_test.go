@@ -299,5 +299,33 @@ func TestIdentityTransportFailureFails(t *testing.T) {
 	}
 }
 
+// TestIdentityDrainFailureFails proves a drain failure after the report row
+// leaves the session desynchronized: the connection fails instead of reporting
+// an identity read from a stream that cannot be finished.
+func TestIdentityDrainFailureFails(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		peer.SetVersionReport("")
+		if _, err := peer.ReadStartup(); err != nil {
+			return
+		}
+		if err := peer.StartupOK(nil); err != nil {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.RowDescription([]wire.ColumnDescription{
+			{Name: "version", TypeOID: 25, TypeLen: -1, TypeMod: -1, Format: 0},
+		})
+		_ = peer.DataRow([][]byte{[]byte("KingbaseES V009R001C010")})
+		// The terminal ReadyForQuery never arrives, so Close cannot drain.
+		_ = peer.Close()
+	})
+	_, err := connectPeer(t, srv, "")
+	if err == nil || !strings.Contains(err.Error(), "capture server identity") {
+		t.Fatalf("Connect = %v, want a capture failure", err)
+	}
+}
+
 // testServerVersionText is the startup version string shared by these tests.
 const testServerVersionText = "12.1"

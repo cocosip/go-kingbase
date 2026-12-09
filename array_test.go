@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -645,5 +646,225 @@ func TestArrayThroughDatabaseSQL(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got.Elements, []int64{1, 2}) {
 		t.Errorf("scanned elements = %#v, want [1 2]", got.Elements)
+	}
+}
+
+// TestArrayValueEncodesScalarKinds covers the scalar element kinds
+// database/sql's converter hands the array encoder.
+func TestArrayValueEncodesScalarKinds(t *testing.T) {
+	cases := []struct {
+		name  string
+		value driver.Valuer
+		want  driver.Value
+	}{
+		{"floats", Array[float64]{Valid: true, Elements: []float64{1.5, -0.25}}, `{"1.5","-0.25"}`},
+		{"booleans", Array[bool]{Valid: true, Elements: []bool{true, false}}, `{"true","false"}`},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			got, err := testCase.value.Value()
+			if err != nil {
+				t.Fatalf("Value: %v", err)
+			}
+			if got != testCase.want {
+				t.Errorf("Value = %#v, want %#v", got, testCase.want)
+			}
+		})
+	}
+}
+
+// TestArrayValueRejectsDimensionBounds covers the declared-shape guards: the
+// element cap, the lower-bound range and an upper bound that overflows it.
+func TestArrayValueRejectsDimensionBounds(t *testing.T) {
+	cases := []struct {
+		name  string
+		value driver.Valuer
+	}{
+		{
+			"element cap",
+			Array[int64]{Valid: true, Dimensions: []ArrayDimension{{maxArrayElements, 1}, {2, 1}}, Elements: []int64{1}},
+		},
+		{
+			"lower bound underflow",
+			Array[int64]{Valid: true, Dimensions: []ArrayDimension{{1, minArrayLowerBound - 1}}, Elements: []int64{1}},
+		},
+		{
+			"lower bound overflow",
+			Array[int64]{Valid: true, Dimensions: []ArrayDimension{{1, maxArrayLowerBound + 1}}, Elements: []int64{1}},
+		},
+		{
+			"upper bound overflow",
+			Array[int64]{Valid: true, Dimensions: []ArrayDimension{{2, maxArrayLowerBound}}, Elements: []int64{1, 2}},
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if _, err := testCase.value.Value(); err == nil {
+				t.Error("Value succeeded, want a dimension error")
+			}
+		})
+	}
+}
+
+// TestArrayValueReportsNestedElementError proves an element error raised one
+// level down is propagated out of the recursive writer.
+func TestArrayValueReportsNestedElementError(t *testing.T) {
+	value := Array[struct{}]{
+		Valid:      true,
+		Dimensions: []ArrayDimension{{1, 1}, {1, 1}},
+		Elements:   []struct{}{{}},
+	}
+	if _, err := value.Value(); err == nil {
+		t.Error("Value succeeded, want an unsupported element error from the nested level")
+	}
+}
+
+// TestArrayScanRejectsUnsupportedSource covers the source-type guard.
+func TestArrayScanRejectsUnsupportedSource(t *testing.T) {
+	var got Array[int64]
+	if err := got.Scan(42); err == nil || !strings.Contains(err.Error(), "cannot scan") {
+		t.Fatalf("Scan(int) = %v, want a source type error", err)
+	}
+}
+
+// TestArrayScanRejectsBlankText covers the whitespace-only text guard.
+func TestArrayScanRejectsBlankText(t *testing.T) {
+	for _, source := range []string{"", " \t\r\n"} {
+		var got Array[int64]
+		if err := got.Scan(source); err == nil {
+			t.Errorf("Scan(%q) succeeded, want an empty array error", source)
+		}
+	}
+}
+
+// TestArrayScanPointerScannerElements proves a pointer element type whose
+// pointer implements sql.Scanner is scanned directly instead of being
+// dereferenced into a plain struct.
+func TestArrayScanPointerScannerElements(t *testing.T) {
+	var got Array[*sql.NullString]
+	if err := got.Scan(`{a,NULL}`); err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(got.Elements) != 2 || got.Elements[0] == nil || got.Elements[1] != nil {
+		t.Fatalf("Elements = %v, want a scanned pointer and NULL", got.Elements)
+	}
+	want := sql.NullString{String: "a", Valid: true}
+	if *got.Elements[0] != want {
+		t.Errorf("element = %+v, want %+v", *got.Elements[0], want)
+	}
+}
+
+// TestArrayScanNumericElements covers the unsigned and float element kinds and
+// their conversion errors.
+func TestArrayScanNumericElements(t *testing.T) {
+	var unsigned Array[uint64]
+	if err := unsigned.Scan(`{1,18446744073709551615}`); err != nil {
+		t.Fatalf("Scan(uint64): %v", err)
+	}
+	wantUnsigned := []uint64{1, 1<<64 - 1}
+	if !reflect.DeepEqual(unsigned.Elements, wantUnsigned) {
+		t.Errorf("uint64 elements = %#v, want %#v", unsigned.Elements, wantUnsigned)
+	}
+
+	var floats Array[float32]
+	if err := floats.Scan(`{1.5,-2}`); err != nil {
+		t.Fatalf("Scan(float32): %v", err)
+	}
+	wantFloats := []float32{1.5, -2}
+	if !reflect.DeepEqual(floats.Elements, wantFloats) {
+		t.Errorf("float32 elements = %#v, want %#v", floats.Elements, wantFloats)
+	}
+
+	var booleans Array[bool]
+	if err := booleans.Scan(`{t,no}`); err != nil {
+		t.Fatalf("Scan(bool): %v", err)
+	}
+	if !reflect.DeepEqual(booleans.Elements, []bool{true, false}) {
+		t.Errorf("bool elements = %#v, want [true false]", booleans.Elements)
+	}
+
+	for _, testCase := range []struct {
+		name string
+		scan func() error
+	}{
+		{"negative uint", func() error { var a Array[uint64]; return a.Scan(`{-1}`) }},
+		{"malformed float", func() error { var a Array[float64]; return a.Scan(`{x}`) }},
+	} {
+		if err := testCase.scan(); err == nil {
+			t.Errorf("%s: Scan succeeded, want a conversion error", testCase.name)
+		}
+	}
+}
+
+// TestArrayScanRejectsUnrepresentableElements covers the remaining element
+// kinds a typed array cannot represent.
+func TestArrayScanRejectsUnrepresentableElements(t *testing.T) {
+	cases := []struct {
+		name string
+		scan func() error
+		want string
+	}{
+		{"non-empty interface", func() error { var a Array[fmt.Stringer]; return a.Scan(`{a}`) }, "cannot be represented"},
+		{"complex kind", func() error { var a Array[complex128]; return a.Scan(`{1}`) }, "unsupported array element type"},
+		{"non-byte slice", func() error { var a Array[[]string]; return a.Scan(`{a}`) }, "unsupported array element type"},
+		{"malformed bytea", func() error { var a Array[[]byte]; return a.Scan(`{"\\xzz"}`) }, "cannot decode"},
+		{"malformed time", func() error { var a Array[time.Time]; return a.Scan(`{nope}`) }, "invalid time element"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			err := testCase.scan()
+			if err == nil || !strings.Contains(err.Error(), testCase.want) {
+				t.Fatalf("Scan error = %v, want %q", err, testCase.want)
+			}
+		})
+	}
+}
+
+// TestArrayScanRejectsMalformedDimensions covers every dimension-decoration
+// error the parser names.
+func TestArrayScanRejectsMalformedDimensions(t *testing.T) {
+	cases := []string{
+		`[a:1]={1}`,
+		`[1:a]={1}`,
+		`[1]={1}`,
+		`[1:2={1}`,
+		`[0:-1]={1}`,
+		`[-:1]={1}`,
+		`[99999999999:1]={1}`,
+		`[-1000000:1000000]={1}`,
+		`[1:1]=x`,
+		`[1:1]={}`,
+		`[1:1]={{1}}`,
+		`[1:1][1:1][1:1][1:1][1:1][1:1][1:1]={1}`,
+	}
+	for _, source := range cases {
+		var got Array[int64]
+		if err := got.Scan(source); err == nil {
+			t.Errorf("Scan(%q) succeeded, want a dimension error", source)
+		}
+	}
+}
+
+// TestArrayScanRejectsTrailingBackslash covers the unterminated escape in a
+// bare element and in a quoted element.
+func TestArrayScanRejectsTrailingBackslash(t *testing.T) {
+	for _, source := range []string{`{a\`, `{"a\`} {
+		var got Array[string]
+		if err := got.Scan(source); err == nil {
+			t.Errorf("Scan(%q) succeeded, want a trailing backslash error", source)
+		}
+	}
+}
+
+// TestArrayBareEscapedSpaceIsElementData proves an escaped trailing space is
+// element data, not trimming padding, so it survives the bare-element reader.
+func TestArrayBareEscapedSpaceIsElementData(t *testing.T) {
+	var got Array[string]
+	if err := got.Scan(`{a\ ,b}`); err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	want := []string{"a ", "b"}
+	if !reflect.DeepEqual(got.Elements, want) {
+		t.Errorf("Elements = %#v, want %#v", got.Elements, want)
 	}
 }

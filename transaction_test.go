@@ -287,3 +287,144 @@ func TestSQLServerTransactionVerbs(t *testing.T) {
 		t.Fatalf("Rollback: %v", err)
 	}
 }
+
+func TestBeginUsesDefaultOptions(t *testing.T) {
+	srv := startTransactionPeer(t, testBeginSQL, "ROLLBACK")
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	txn, err := physical.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if err := txn.Rollback(); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	_ = physical.Close()
+}
+
+func TestBeginTxExecFailure(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.ErrorResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: testSeverity},
+			wire.ErrorField{Code: wire.ErrorCode, Value: "25001"},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: "cannot begin"},
+		)
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if _, err := physical.BeginTx(context.Background(), driver.TxOptions{}); err == nil ||
+		!strings.Contains(err.Error(), "cannot begin") {
+		t.Fatalf("BeginTx = %v, want the server error", err)
+	}
+	_ = physical.Close()
+}
+
+func TestBeginTxServerStaysIdle(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.CommandComplete(testBeginSQL)
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if _, err := physical.BeginTx(context.Background(), driver.TxOptions{}); err == nil ||
+		!strings.Contains(err.Error(), "did not enter a transaction") {
+		t.Fatalf("BeginTx = %v, want a did-not-enter error", err)
+	}
+	if physical.netConn != nil {
+		t.Fatal("BeginTx left a connection whose transaction state is unknown")
+	}
+}
+
+func TestFinishTransactionExecFailure(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.CommandComplete(testBeginSQL)
+		_ = peer.ReadyForQuery(wire.StatusInTransaction)
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.ErrorResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: testSeverity},
+			wire.ErrorField{Code: wire.ErrorCode, Value: "25P02"},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: "commit failed"},
+		)
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	txn, err := physical.BeginTx(context.Background(), driver.TxOptions{})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if err := txn.Commit(); err == nil || !strings.Contains(err.Error(), "commit failed") {
+		t.Fatalf("Commit = %v, want the server error", err)
+	}
+	_ = physical.Close()
+}
+
+func TestFinishTransactionServerStaysInTransaction(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.CommandComplete(testBeginSQL)
+		_ = peer.ReadyForQuery(wire.StatusInTransaction)
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.CommandComplete("COMMIT")
+		_ = peer.ReadyForQuery(wire.StatusInTransaction)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	txn, err := physical.BeginTx(context.Background(), driver.TxOptions{})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if err := txn.Commit(); err == nil || !strings.Contains(err.Error(), "did not close") {
+		t.Fatalf("Commit = %v, want a did-not-close error", err)
+	}
+	if physical.netConn != nil {
+		t.Fatal("a commit that did not close the transaction left the connection reusable")
+	}
+}
+
+func TestBeginStatementReadUncommitted(t *testing.T) {
+	got, err := beginStatement(ModePG, driver.TxOptions{Isolation: driver.IsolationLevel(sql.LevelReadUncommitted)})
+	if err != nil || got != "BEGIN ISOLATION LEVEL READ UNCOMMITTED" {
+		t.Fatalf("beginStatement(read uncommitted) = %q, %v", got, err)
+	}
+}

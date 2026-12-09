@@ -380,5 +380,5 @@ Examples do not add live evidence.
 - The vendor conveniences the ledger marks `defer` (`*ReturnStatus`, the routine conveniences and
   automatic routine OUT cursor creation) have no counterpart here, so code that uses them does not
   compile instead of misbehaving. Branches inside shipped features that still lack a named test are
-  listed as test gaps in the [development plan](go-driver-development.md#83-known-test-gaps-2026-12-03);
+  listed as test gaps in the [development plan](go-driver-development.md#83-known-test-gaps-2026-12-09);
   a test gap is not a deferral and does not change a documented contract.

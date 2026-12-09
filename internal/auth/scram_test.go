@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 )
@@ -197,5 +198,71 @@ func TestNewSCRAMClientRandomNonce(t *testing.T) {
 	}
 	if !strings.HasPrefix(firstMessage, "n,,n=,r=") {
 		t.Errorf("client-first = %q, want empty user name", firstMessage)
+	}
+}
+
+// TestSCRAMServerFirstBounds covers the nonce and salt size limits that reject
+// a server trying to make the client hash an unreasonable amount of data.
+func TestSCRAMServerFirstBounds(t *testing.T) {
+	cases := []struct {
+		name    string
+		message string
+		want    string
+	}{
+		{
+			name:    "nonce too long",
+			message: "r=" + strings.Repeat("x", maxSCRAMNonceLen+1) + ",s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+			want:    "nonce is too long",
+		},
+		{
+			name: "salt too long",
+			message: "r=" + newTestSCRAMClient().nonce + "A,s=" +
+				base64.StdEncoding.EncodeToString(make([]byte, maxSCRAMSaltLen+1)) + ",i=4096",
+			want: "salt length",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newTestSCRAMClient()
+			client.ClientFirst()
+			_, err := client.HandleServerFirst([]byte(tc.message))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestSCRAMVerifyServerFinalMalformed covers every rejection branch of the
+// server-final check: oversize, malformed attributes, missing signature, bad
+// base64, an unsolicited signature and a too-large message.
+func TestSCRAMVerifyServerFinalMalformed(t *testing.T) {
+	cases := []struct {
+		name    string
+		message string
+		// handshake runs the client up to a derived server signature.
+		handshake bool
+		want      string
+	}{
+		{"oversized", "v=" + strings.Repeat("x", maxSCRAMMessageLen), true, "too large"},
+		{"malformed attribute", "v", true, "malformed"},
+		{"missing signature", ",,", true, "lacks a signature"},
+		{"bad base64", "v=%%%", true, "not valid base64"},
+		{"unsolicited signature", "v=AAAA", false, "no SCRAM server signature was expected"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newTestSCRAMClient()
+			client.ClientFirst()
+			if tc.handshake {
+				if _, err := client.HandleServerFirst([]byte(scramTestServerFirst)); err != nil {
+					t.Fatalf("HandleServerFirst: %v", err)
+				}
+			}
+			err := client.VerifyServerFinal([]byte(tc.message))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want containing %q", err, tc.want)
+			}
+		})
 	}
 }

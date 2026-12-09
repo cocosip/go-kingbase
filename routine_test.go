@@ -97,3 +97,29 @@ func TestRoutineConvenienceLeavesStatementsAlone(t *testing.T) {
 		}
 	}
 }
+
+func TestRoutineIdentifierComponentQuoting(t *testing.T) {
+	profile := modeProfile{name: "quoted", identifierQuotes: `"`, routineConvenience: true}
+	for _, query := range []string{`"a""b"`, `"dbo"."a""b"`} {
+		if got := profile.rewriteRoutine(query); got != "EXEC "+query {
+			t.Errorf("rewriteRoutine(%q) = %q, want EXEC with a doubled quote", query, got)
+		}
+	}
+	// A profile without identifier quotes does not treat [..] or ".." as a
+	// procedure component, so the statement stays untouched.
+	unquoted := modeProfile{name: "unquoted", routineConvenience: true}
+	for _, query := range []string{`[dbo].[proc]`, `"dbo"."proc"`} {
+		if got := unquoted.rewriteRoutine(query); got != query {
+			t.Errorf("rewriteRoutine(%q) = %q, want unchanged", query, got)
+		}
+	}
+}
+
+func TestConnRewriteRoutineUnknownMode(t *testing.T) {
+	physical := &conn{mode: CompatibilityMode(99)}
+	for _, query := range []string{"proc", "dbo.proc"} {
+		if got := physical.rewriteRoutine(query); got != query {
+			t.Errorf("unknown-mode rewriteRoutine(%q) = %q, want unchanged", query, got)
+		}
+	}
+}

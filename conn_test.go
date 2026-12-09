@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cocosip/go-kingbase/internal/auth"
 	"github.com/cocosip/go-kingbase/internal/testpeer"
 	"github.com/cocosip/go-kingbase/internal/wire"
 )
@@ -957,5 +958,317 @@ func TestReadSASLDataSkipsNotices(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "unexpected authentication request") {
 		t.Errorf("readSASLData error = %v, want the code mismatch after the notices", err)
+	}
+}
+
+// TestHandshakeErrorPaths covers the startup-frame failures the handshake
+// reports instead of publishing a half-initialized session.
+func TestHandshakeErrorPaths(t *testing.T) {
+	cases := []struct {
+		name   string
+		script func(*testpeer.Conn)
+		want   string
+	}{
+		{
+			name: "malformed parameter status",
+			script: func(peer *testpeer.Conn) {
+				_ = peer.WriteMessage(wire.MsgParameterStatus, []byte{'a'})
+			},
+			want: "malformed ParameterStatus",
+		},
+		{
+			name: "oversized parameter name",
+			script: func(peer *testpeer.Conn) {
+				_ = peer.WriteMessage(wire.MsgParameterStatus,
+					wire.EncodeParameterStatus(strings.Repeat("n", maxSessionParameterNameBytes+1), "v"))
+			},
+			want: "session parameter name",
+		},
+		{
+			name: "malformed backend key data",
+			script: func(peer *testpeer.Conn) {
+				_ = peer.WriteMessage(wire.MsgBackendKeyData, []byte{1})
+			},
+			want: "malformed BackendKeyData",
+		},
+		{
+			name: "malformed ready for query",
+			script: func(peer *testpeer.Conn) {
+				_ = peer.WriteMessage(wire.MsgAuthentication, wire.EncodeAuthenticationOk())
+				_ = peer.WriteMessage(wire.MsgReadyForQuery, nil)
+			},
+			want: "malformed ReadyForQuery",
+		},
+		{
+			name: "unsupported protocol level",
+			script: func(peer *testpeer.Conn) {
+				_ = peer.WriteMessage(wire.MsgNegotiateProtocolLevel, nil)
+			},
+			want: "does not support protocol",
+		},
+		{
+			name: "unexpected startup message",
+			script: func(peer *testpeer.Conn) {
+				_ = peer.WriteMessage(wire.MsgCommandComplete, wire.EncodeCommandComplete("SELECT 1"))
+			},
+			want: "unexpected message",
+		},
+		{
+			name: "malformed authentication request",
+			script: func(peer *testpeer.Conn) {
+				_ = peer.WriteMessage(wire.MsgAuthentication, []byte{1})
+			},
+			want: "malformed authentication request",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+				if _, err := peer.ReadStartup(); err != nil {
+					return
+				}
+				tc.script(peer)
+			})
+			_, err := connectPeer(t, srv, "")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Connect error = %v, want containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestHandleAuthenticationRejectsMalformedAndUnexpected(t *testing.T) {
+	physical := &conn{cfg: &Config{User: "alice", Password: "secret"}}
+	if err := physical.handleAuthentication([]byte{1}); err == nil ||
+		!strings.Contains(err.Error(), "malformed authentication request") {
+		t.Errorf("handleAuthentication(short) = %v, want a malformed-request error", err)
+	}
+	if err := physical.handleAuthentication(wire.EncodeAuthenticationSASLContinue(nil)); err == nil ||
+		!strings.Contains(err.Error(), "unexpected authentication request") {
+		t.Errorf("handleAuthentication(SASLContinue) = %v, want an unexpected-request error", err)
+	}
+}
+
+func TestHandshakeWriteFailure(t *testing.T) {
+	client, server := net.Pipe()
+	_ = server.Close()
+	physical := &conn{
+		cfg:     &Config{User: "alice"},
+		netConn: client,
+		writer:  wire.NewWriter(client),
+		params:  make(map[string]string),
+	}
+	if err := physical.handshake(); err == nil || !strings.Contains(err.Error(), "send startup packet") {
+		t.Fatalf("handshake on a closed socket = %v, want a send-startup error", err)
+	}
+}
+
+func TestWritePasswordFailure(t *testing.T) {
+	client, server := net.Pipe()
+	_ = server.Close()
+	physical := &conn{writer: wire.NewWriter(client)}
+	if err := physical.writePassword("secret"); err == nil || !strings.Contains(err.Error(), "send password") {
+		t.Fatalf("writePassword on a closed socket = %v, want a send-password error", err)
+	}
+}
+
+func TestAuthenticateSCRAMWriteFailure(t *testing.T) {
+	client, server := net.Pipe()
+	_ = server.Close()
+	physical := &conn{
+		cfg:     &Config{User: "alice", Password: "secret"},
+		netConn: client,
+		writer:  wire.NewWriter(client),
+		params:  make(map[string]string),
+	}
+	if err := physical.authenticateSCRAM([]string{auth.SCRAMMechanism}); err == nil ||
+		!strings.Contains(err.Error(), "send SASL initial response") {
+		t.Fatalf("authenticateSCRAM on a closed socket = %v, want a send error", err)
+	}
+}
+
+func TestAuthenticateSCRAMReadFailure(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if _, err := peer.ReadStartup(); err != nil {
+			return
+		}
+		if err := peer.WriteMessage(wire.MsgAuthentication, wire.EncodeAuthenticationSASL(auth.SCRAMMechanism)); err != nil {
+			return
+		}
+		if _, _, err := peer.ReadMessage(); err != nil {
+			return
+		}
+		_ = peer.Close()
+	})
+	_, err := connectPeer(t, srv, "password="+testPassword)
+	if err == nil || !strings.Contains(err.Error(), "read SASL response") {
+		t.Fatalf("Connect error = %v, want a SASL read error", err)
+	}
+}
+
+func TestAuthenticateSCRAMRejectsMalformedServerFirst(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if _, err := peer.ReadStartup(); err != nil {
+			return
+		}
+		if err := peer.WriteMessage(wire.MsgAuthentication, wire.EncodeAuthenticationSASL(auth.SCRAMMechanism)); err != nil {
+			return
+		}
+		if _, _, err := peer.ReadMessage(); err != nil {
+			return
+		}
+		_ = peer.WriteMessage(wire.MsgAuthentication, wire.EncodeAuthenticationSASLContinue([]byte("garbage")))
+	})
+	_, err := connectPeer(t, srv, "password="+testPassword)
+	if err == nil || !strings.Contains(err.Error(), "SCRAM") {
+		t.Fatalf("Connect error = %v, want a SCRAM server-first error", err)
+	}
+}
+
+// TestAuthenticateSCRAMResponseWriteFailure proves a socket that dies after the
+// server-first message surfaces as a send error, not as an accepted session.
+func TestAuthenticateSCRAMResponseWriteFailure(t *testing.T) {
+	client, server := net.Pipe()
+	defer func() { _ = client.Close() }()
+	physical := &conn{
+		cfg:     &Config{User: "alice", Password: "secret"},
+		netConn: client,
+		reader:  wire.NewReader(client, 0),
+		writer:  wire.NewWriter(client),
+		params:  make(map[string]string),
+	}
+	go func() {
+		defer func() { _ = server.Close() }()
+		reader := wire.NewReader(server, 0)
+		typ, payload, err := reader.ReadMessage()
+		if err != nil || typ != wire.MsgPassword {
+			return
+		}
+		_, initial, err := wire.DecodeSASLInitialResponse(payload)
+		if err != nil {
+			return
+		}
+		index := strings.LastIndex(string(initial), ",r=")
+		if index < 0 {
+			return
+		}
+		serverFirst := "r=" + string(initial[index+3:]) + "srv,s=c2FsdA==,i=4096"
+		_ = wire.NewWriter(server).WriteMessage(wire.MsgAuthentication,
+			wire.EncodeAuthenticationSASLContinue([]byte(serverFirst)))
+	}()
+	if err := physical.authenticateSCRAM([]string{auth.SCRAMMechanism}); err == nil ||
+		!strings.Contains(err.Error(), "send SASL response") {
+		t.Fatalf("authenticateSCRAM = %v, want a send-response error", err)
+	}
+}
+
+func TestReadSASLDataErrorBranches(t *testing.T) {
+	cases := []struct {
+		name        string
+		typ         wire.MsgType
+		payload     []byte
+		closeServer bool
+		want        string
+	}{
+		{name: "malformed authentication", typ: wire.MsgAuthentication, payload: []byte{1}, want: "malformed authentication request"},
+		{name: "unexpected message", typ: wire.MsgCommandComplete, payload: wire.EncodeCommandComplete("SELECT 1"), want: "unexpected message"},
+		{name: "read failure", closeServer: true, want: "read SASL response"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			physical := &conn{
+				cfg:     &Config{},
+				netConn: client,
+				reader:  wire.NewReader(client, 0),
+				writer:  wire.NewWriter(client),
+				params:  make(map[string]string),
+			}
+			go func() {
+				if tc.closeServer {
+					_ = server.Close()
+					return
+				}
+				_ = wire.NewWriter(server).WriteMessage(tc.typ, tc.payload)
+				_ = server.Close()
+			}()
+			_, err := physical.readSASLData(wire.AuthSASLContinue)
+			_ = client.Close()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("readSASLData = %v, want containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestSetParameterInvalidatesSessionZone(t *testing.T) {
+	physical := &conn{params: make(map[string]string)}
+	if err := physical.setParameter(sessionTimeZoneParameter, "UTC"); err != nil {
+		t.Fatalf("setParameter: %v", err)
+	}
+	if zone := physical.sessionLocation(); zone == nil || zone.String() != "UTC" {
+		t.Fatalf("sessionLocation = %v, want UTC", zone)
+	}
+	if err := physical.setParameter(sessionTimeZoneParameter, "Europe/Berlin"); err != nil {
+		t.Fatalf("setParameter: %v", err)
+	}
+	if zone := physical.sessionLocation(); zone == nil || zone.String() != "Europe/Berlin" {
+		t.Fatalf("sessionLocation after change = %v, want Europe/Berlin", zone)
+	}
+}
+
+func TestSessionLocationUnloadableZone(t *testing.T) {
+	physical := &conn{params: map[string]string{sessionTimeZoneParameter: "Nowhere/Atlantis"}}
+	if zone := physical.sessionLocation(); zone != nil {
+		t.Fatalf("sessionLocation = %v, want nil for an unloadable zone", zone)
+	}
+	// The second call must report the cached failure without reloading.
+	if zone := physical.sessionLocation(); zone != nil {
+		t.Fatalf("cached sessionLocation = %v, want nil", zone)
+	}
+	alias := &conn{params: map[string]string{"TIME_ZONE": "UTC"}}
+	if zone := alias.sessionLocation(); zone == nil || zone.String() != "UTC" {
+		t.Fatalf("sessionLocation via TIME_ZONE = %v, want UTC", zone)
+	}
+	if zone := (&conn{params: map[string]string{}}).sessionLocation(); zone != nil {
+		t.Fatalf("sessionLocation without a report = %v, want nil", zone)
+	}
+}
+
+func TestSetParameterRejectsOversizedValue(t *testing.T) {
+	physical := &conn{params: make(map[string]string)}
+	err := physical.setParameter("setting", strings.Repeat("x", maxSessionParameterBytes+1))
+	if err == nil || !strings.Contains(err.Error(), `session parameter "setting"`) {
+		t.Fatalf("setParameter(oversized value) = %v, want a bounded-value error", err)
+	}
+}
+
+// sessionCovCloseErrorConn makes Close fail while the embedded pipe still
+// supports the deadline and write the driver performs before closing.
+type sessionCovCloseErrorConn struct {
+	net.Conn
+}
+
+func (c sessionCovCloseErrorConn) Close() error {
+	_ = c.Conn.Close()
+	return errors.New("close failed")
+}
+
+func TestConnCloseReportsError(t *testing.T) {
+	client, server := net.Pipe()
+	go func() {
+		reader := wire.NewReader(server, 0)
+		_, _, _ = reader.ReadMessage()
+		_ = server.Close()
+	}()
+	physical := &conn{
+		netConn: sessionCovCloseErrorConn{client},
+		writer:  wire.NewWriter(client),
+	}
+	if err := physical.Close(); err == nil || !strings.Contains(err.Error(), "close:") {
+		t.Fatalf("Close = %v, want a wrapped close error", err)
+	}
+	if physical.netConn != nil {
+		t.Fatal("Close left the connection published")
 	}
 }

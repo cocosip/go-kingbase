@@ -375,6 +375,11 @@ func (r *rows) NextResultSet() error {
 				r.ready = true
 				return io.EOF
 			}
+			// The drained set ended at its CommandComplete; the messages that
+			// follow belong to the next statement. Mark the set finished so an
+			// asynchronous notice cannot trigger a second drain that would
+			// consume the next set's RowDescription.
+			r.finished = true
 		}
 		if r.resultSets >= maxResultSets {
 			r.fail()

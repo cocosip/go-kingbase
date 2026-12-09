@@ -3,11 +3,14 @@ package kingbase
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cocosip/go-kingbase/internal/testpeer"
 	"github.com/cocosip/go-kingbase/internal/wire"
@@ -298,4 +301,195 @@ func TestConcurrentConnectorModeIsolation(t *testing.T) {
 		}()
 	}
 	wait.Wait()
+}
+
+// TestConnectAllEndpointsFail proves the multi-endpoint failure keeps every
+// candidate's cause instead of reporting only the first.
+func TestConnectAllEndpointsFail(t *testing.T) {
+	ports := make([]int, 0, 2)
+	for i := 0; i < 2; i++ {
+		reserved, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		ports = append(ports, reserved.Addr().(*net.TCPAddr).Port)
+		_ = reserved.Close()
+	}
+	cfg, err := ParseConfig(fmt.Sprintf(
+		"host=127.0.0.1,127.0.0.1 port=%d,%d user=alice dbname=tenant sslmode=disable", ports[0], ports[1]))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	_, err = (&Connector{cfg: cfg}).Connect(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "no configured endpoint accepted") {
+		t.Fatalf("Connect = %v, want the aggregated endpoint failure", err)
+	}
+	for _, port := range ports {
+		if !strings.Contains(err.Error(), fmt.Sprintf("127.0.0.1:%d", port)) {
+			t.Errorf("aggregated error does not name port %d: %v", port, err)
+		}
+	}
+}
+
+func TestCheckTargetSessionErrorPaths(t *testing.T) {
+	cases := []struct {
+		name   string
+		attrs  string
+		script func(*testpeer.Conn)
+		want   string
+	}{
+		{
+			name:  "query failure",
+			attrs: "target_session_attrs=read-write",
+			script: func(peer *testpeer.Conn) {
+				_ = peer.ErrorResponse(
+					wire.ErrorField{Code: wire.ErrorSeverity, Value: testSeverity},
+					wire.ErrorField{Code: wire.ErrorCode, Value: "42501"},
+					wire.ErrorField{Code: wire.ErrorMessage, Value: "target probe failed"},
+				)
+				_ = peer.ReadyForQuery(wire.StatusIdle)
+			},
+			want: "target probe failed",
+		},
+		{
+			name:  "no rows",
+			attrs: "target_session_attrs=read-write",
+			script: func(peer *testpeer.Conn) {
+				_ = peer.CommandComplete("SHOW")
+				_ = peer.ReadyForQuery(wire.StatusIdle)
+			},
+			want: "no transaction_read_only value",
+		},
+		{
+			name:  "null value",
+			attrs: "target_session_attrs=read-write",
+			script: func(peer *testpeer.Conn) {
+				_ = peer.RowDescription([]wire.ColumnDescription{
+					{Name: "transaction_read_only", TypeOID: 25, TypeLen: -1, TypeMod: -1, Format: 0},
+				})
+				_ = peer.DataRow([][]byte{nil})
+				_ = peer.CommandComplete("SHOW")
+				_ = peer.ReadyForQuery(wire.StatusIdle)
+			},
+			want: "no transaction_read_only value",
+		},
+		{
+			name:  "next error",
+			attrs: "target_session_attrs=read-write",
+			script: func(peer *testpeer.Conn) {
+				_ = peer.RowDescription([]wire.ColumnDescription{
+					{Name: "transaction_read_only", TypeOID: 25, TypeLen: -1, TypeMod: -1, Format: 0},
+				})
+				_ = peer.ErrorResponse(
+					wire.ErrorField{Code: wire.ErrorSeverity, Value: testSeverity},
+					wire.ErrorField{Code: wire.ErrorCode, Value: "XX000"},
+					wire.ErrorField{Code: wire.ErrorMessage, Value: "target next failed"},
+				)
+				_ = peer.ReadyForQuery(wire.StatusIdle)
+			},
+			want: "target next failed",
+		},
+		{
+			name:  "read-only mismatch",
+			attrs: "target_session_attrs=read-only",
+			script: func(peer *testpeer.Conn) {
+				_ = peer.RowDescription([]wire.ColumnDescription{
+					// Binary format makes the decoder hand back []byte, the other
+					// representation the report switch must accept.
+					{Name: "transaction_read_only", TypeOID: 25, TypeLen: -1, TypeMod: -1, Format: 1},
+				})
+				_ = peer.DataRow([][]byte{[]byte("off")})
+				_ = peer.CommandComplete("SHOW")
+				_ = peer.ReadyForQuery(wire.StatusIdle)
+			},
+			want: "read-only is not satisfied",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+				if !startupOK(peer) {
+					return
+				}
+				payload, ok := expectMessage(peer, wire.MsgQuery)
+				if !ok {
+					return
+				}
+				if sql, err := wire.DecodeQuery(payload); err != nil || sql != "SHOW transaction_read_only" {
+					peer.Errorf("target query = %q, %v, want SHOW transaction_read_only", sql, err)
+					return
+				}
+				tc.script(peer)
+				waitTerminate(peer)
+			})
+			_, err := connectPeer(t, srv, tc.attrs)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Connect error = %v, want containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// sessionCovFlipContext reports Err from a mutable field while its Done channel
+// never closes, so a test can model a cancellation observed exactly after
+// connection setup without arming the socket deadline.
+type sessionCovFlipContext struct {
+	err error
+}
+
+func (*sessionCovFlipContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (*sessionCovFlipContext) Done() <-chan struct{}       { return nil }
+func (c *sessionCovFlipContext) Err() error                { return c.err }
+func (*sessionCovFlipContext) Value(any) any               { return nil }
+
+// TestConnectEndpointInterruptedAfterSetup proves a context that is cancelled
+// once the catalog has been read fails setup instead of publishing the session.
+func TestConnectEndpointInterruptedAfterSetup(t *testing.T) {
+	ctx := &sessionCovFlipContext{}
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		peer.DisableAutoCatalog()
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		columns := []wire.ColumnDescription{
+			{Name: "oid", TypeOID: 26, TypeLen: 4, TypeMod: -1, Format: 0},
+			{Name: "nspname", TypeOID: 25, TypeLen: -1, TypeMod: -1, Format: 0},
+			{Name: "typname", TypeOID: 25, TypeLen: -1, TypeMod: -1, Format: 0},
+			{Name: "typtype", TypeOID: 18, TypeLen: 1, TypeMod: -1, Format: 0},
+			{Name: "typlen", TypeOID: 21, TypeLen: 2, TypeMod: -1, Format: 0},
+			{Name: "typbasetype", TypeOID: 26, TypeLen: 4, TypeMod: -1, Format: 0},
+			{Name: "typelem", TypeOID: 26, TypeLen: 4, TypeMod: -1, Format: 0},
+			{Name: "typrelid", TypeOID: 26, TypeLen: 4, TypeMod: -1, Format: 0},
+			{Name: "typdelim", TypeOID: 18, TypeLen: 1, TypeMod: -1, Format: 0},
+		}
+		row := [][]byte{
+			[]byte("23"), []byte("pg_catalog"), []byte("int4"), []byte("b"),
+			[]byte("4"), []byte("0"), []byte("0"), []byte("0"), []byte(","),
+		}
+		if err := peer.RowDescription(columns); err != nil {
+			peer.Errorf("RowDescription: %v", err)
+			return
+		}
+		if err := peer.DataRow(row); err != nil {
+			peer.Errorf("DataRow: %v", err)
+			return
+		}
+		if err := peer.CommandComplete("SELECT 1"); err != nil {
+			peer.Errorf("CommandComplete: %v", err)
+			return
+		}
+		// Cancellation is observable before the final ReadyForQuery, so the
+		// setup check sees it after the catalog has been read completely.
+		ctx.err = context.Canceled
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+	})
+	cfg := peerConfig(t, srv, "")
+	connector := &Connector{cfg: cfg}
+	if _, err := connector.connectEndpoint(ctx, cfg, cfg.endpoints()[0]); err == nil ||
+		!errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "interrupted") {
+		t.Fatalf("connectEndpoint = %v, want an interrupted-setup cancellation", err)
+	}
 }

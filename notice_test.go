@@ -241,3 +241,34 @@ func TestNoticeHandlerCannotReenterConnection(t *testing.T) {
 		t.Fatalf("reentrant command error = %v, want the notice-handler refusal", reentryErr)
 	}
 }
+
+// TestEmptyNoticePayloadIsDiscarded proves a NoticeResponse with no fields is
+// treated as informational instead of failing the command in flight.
+func TestEmptyNoticePayloadIsDiscarded(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.WriteMessage(wire.MsgNoticeResponse, nil)
+		_ = peer.CommandComplete("SELECT 0")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+	cfg := peerConfig(t, srv, "")
+	cfg.NoticeHandler = func(Notice) {}
+	connected, err := (&Connector{cfg: cfg}).Connect(context.Background())
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	physical := connected.(*conn)
+	defer func() { _ = physical.Close() }()
+	if _, err := physical.ExecContext(context.Background(), "SELECT 0", nil); err != nil {
+		t.Fatalf("ExecContext with an empty notice = %v, want success", err)
+	}
+	if physical.netConn == nil {
+		t.Fatal("an empty notice retired the connection")
+	}
+}

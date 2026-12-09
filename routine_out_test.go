@@ -3,6 +3,8 @@ package kingbase
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -192,5 +194,241 @@ func TestRoutineOutputsModeGate(t *testing.T) {
 	if _, err := prepared.execRoutineWithOutputs(context.Background(), nil, []outArgument{out}); err == nil ||
 		!strings.Contains(err.Error(), "no output row for a parameterized CALL") {
 		t.Fatalf("prepared SQLServer error = %v, want the parameterized-CALL limitation", err)
+	}
+}
+
+// routineCovOutArgument builds one OUT argument over a fresh int64 destination.
+func routineCovOutArgument(t *testing.T) outArgument {
+	t.Helper()
+	value := int64(0)
+	out, err := newOutArgument(sql.Out{Dest: &value})
+	if err != nil {
+		t.Fatalf("newOutArgument: %v", err)
+	}
+	return out
+}
+
+func TestNewOutArgumentRejectsNilAndUnconvertibleInput(t *testing.T) {
+	if _, err := newOutArgument(sql.Out{}); err == nil || !strings.Contains(err.Error(), "Dest is nil") {
+		t.Errorf("newOutArgument(nil Dest) error = %v, want a nil-destination rejection", err)
+	}
+	var fn func()
+	if _, err := newOutArgument(sql.Out{Dest: &fn, In: true}); err == nil ||
+		!strings.Contains(err.Error(), "sql.Out input") {
+		t.Errorf("newOutArgument(unconvertible input) error = %v, want an input conversion failure", err)
+	}
+}
+
+type routineCovByte uint8
+
+type routineCovBlob []routineCovByte
+
+type routineCovText string
+
+type routineCovFloat float64
+
+type routineCovFlag bool
+
+func TestAssignOutValueRejectsMismatchedKinds(t *testing.T) {
+	cases := []struct {
+		name    string
+		dest    any
+		value   driver.Value
+		wantErr bool
+	}{
+		{"NULL to non-scanner", new(int64), nil, true},
+		{"int to string", new(string), int64(1), true},
+		{"float to int", new(int64), float64(1), true},
+		{"int to float", new(float64), int64(1), true},
+		{"float32 overflow", new(float32), float64(1e40), true},
+		{"int to bool", new(bool), int64(1), true},
+		{"string to bytes", new([]byte), "x", true},
+		{"bytes to ints", new([]int), []byte{1}, true},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			err := assignOutValue(reflect.ValueOf(testCase.dest).Elem(), testCase.value)
+			if testCase.wantErr != (err != nil) {
+				t.Fatalf("assignOutValue error = %v, wantErr %t", err, testCase.wantErr)
+			}
+		})
+	}
+
+	var number float64
+	if err := assignOutValue(reflect.ValueOf(&number).Elem(), float64(1.5)); err != nil || number != 1.5 {
+		t.Errorf("float assignment = %v, %v, want 1.5", number, err)
+	}
+	var flag bool
+	if err := assignOutValue(reflect.ValueOf(&flag).Elem(), true); err != nil || !flag {
+		t.Errorf("bool assignment = %t, %v, want true", flag, err)
+	}
+	var bytes []byte
+	if err := assignOutValue(reflect.ValueOf(&bytes).Elem(), []byte("ok")); err != nil || string(bytes) != "ok" {
+		t.Errorf("byte-slice assignment = %q, %v, want ok", bytes, err)
+	}
+	// A named byte-slice type is not assignable from []byte, so it exercises the
+	// dedicated SetBytes branch.
+	var named routineCovBlob
+	if err := assignOutValue(reflect.ValueOf(&named).Elem(), []byte("ok")); err != nil || string(named) != "ok" {
+		t.Errorf("named byte-slice assignment = %q, %v, want ok", named, err)
+	}
+	// Named scalar types are not assignable from the predeclared types, so they
+	// exercise the kind-specific setters.
+	var text routineCovText
+	if err := assignOutValue(reflect.ValueOf(&text).Elem(), "ok"); err != nil || string(text) != "ok" {
+		t.Errorf("named string assignment = %q, %v, want ok", text, err)
+	}
+	var namedFloat routineCovFloat
+	if err := assignOutValue(reflect.ValueOf(&namedFloat).Elem(), float64(1.5)); err != nil || float64(namedFloat) != 1.5 {
+		t.Errorf("named float assignment = %v, %v, want 1.5", namedFloat, err)
+	}
+	var namedFlag routineCovFlag
+	if err := assignOutValue(reflect.ValueOf(&namedFlag).Elem(), true); err != nil || !bool(namedFlag) {
+		t.Errorf("named bool assignment = %t, %v, want true", namedFlag, err)
+	}
+}
+
+func TestAssignRoutineRowsBranches(t *testing.T) {
+	output := routineCovOutArgument(t)
+	cases := []struct {
+		name    string
+		rows    *routineCovRows
+		outputs []outArgument
+		wantErr string
+	}{
+		{
+			name:    "count mismatch",
+			rows:    &routineCovRows{columns: []string{"a", "b"}},
+			outputs: []outArgument{output},
+			wantErr: "CALL returned 2 output values for 1 sql.Out arguments",
+		},
+		{
+			name:    "no row",
+			rows:    &routineCovRows{columns: []string{"a"}},
+			outputs: []outArgument{output},
+			wantErr: "CALL returned no output row",
+		},
+		{
+			name:    "row read error",
+			rows:    &routineCovRows{columns: []string{"a"}, errAt: 0, err: errors.New("boom")},
+			outputs: []outArgument{output},
+			wantErr: "boom",
+		},
+		{
+			name:    "more than one row",
+			rows:    &routineCovRows{columns: []string{"a"}, rows: [][]driver.Value{{int64(1)}, {int64(2)}}},
+			outputs: []outArgument{output},
+			wantErr: "CALL returned more than one output row",
+		},
+		{
+			name:    "second row read error",
+			rows:    &routineCovRows{columns: []string{"a"}, rows: [][]driver.Value{{int64(1)}}, errAt: 1, err: errors.New("boom")},
+			outputs: []outArgument{output},
+			wantErr: "boom",
+		},
+		{
+			name:    "close error",
+			rows:    &routineCovRows{columns: []string{"a"}, rows: [][]driver.Value{{int64(1)}}, closeErr: errors.New("close boom")},
+			outputs: []outArgument{output},
+			wantErr: "close boom",
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			_, err := assignRoutineRows(testCase.rows, testCase.outputs)
+			if err == nil || !strings.Contains(err.Error(), testCase.wantErr) {
+				t.Fatalf("assignRoutineRows error = %v, want %q", err, testCase.wantErr)
+			}
+		})
+	}
+
+	var assignErrDest struct{}
+	badOut, err := newOutArgument(sql.Out{Dest: &assignErrDest})
+	if err != nil {
+		t.Fatalf("newOutArgument: %v", err)
+	}
+	if _, err := assignRoutineRows(
+		&routineCovRows{columns: []string{"a"}, rows: [][]driver.Value{{int64(1)}}},
+		[]outArgument{badOut}); err == nil || !strings.Contains(err.Error(), "assign sql.Out argument 1") {
+		t.Errorf("assignRoutineRows assignment error = %v, want an argument assignment failure", err)
+	}
+
+	value := int64(0)
+	goodOut, err := newOutArgument(sql.Out{Dest: &value})
+	if err != nil {
+		t.Fatalf("newOutArgument: %v", err)
+	}
+	result, err := assignRoutineRows(
+		&routineCovRows{columns: []string{"a"}, rows: [][]driver.Value{{int64(4)}}},
+		[]outArgument{goodOut})
+	if err != nil || value != 4 {
+		t.Fatalf("assignRoutineRows = %v, %v, want output 4", value, err)
+	}
+	if affected, err := result.RowsAffected(); err != nil || affected != -1 {
+		t.Errorf("RowsAffected = %d, %v, want -1", affected, err)
+	}
+}
+
+func TestStmtExecRoutineWithOutputsBranches(t *testing.T) {
+	output := routineCovOutArgument(t)
+	physical := &conn{mode: ModePG}
+	if _, err := physical.execRoutineWithOutputs(context.Background(), "CALL p($1)", nil, []outArgument{output}); err == nil {
+		t.Fatal("execRoutineWithOutputs accepted a CALL with an unbound parameter")
+	}
+	prepared := &stmt{conn: &conn{mode: ModePG}, query: "SELECT 1"}
+	if _, err := prepared.execRoutineWithOutputs(context.Background(), nil, []outArgument{output}); err == nil ||
+		!strings.Contains(err.Error(), "requires a CALL") {
+		t.Fatalf("non-CALL error = %v, want a CALL requirement", err)
+	}
+
+	// A connection without a live socket makes the prepared query fail before
+	// anything is sent, which must surface as the query error.
+	unconnected := &stmt{conn: &conn{mode: ModePG}, query: "CALL p()", name: "x"}
+	if _, err := unconnected.execRoutineWithOutputs(context.Background(), nil, []outArgument{output}); !errors.Is(err, driver.ErrBadConn) {
+		t.Fatalf("query error = %v, want driver.ErrBadConn", err)
+	}
+}
+
+func TestStmtExecRoutineWithOutputsAssignsRow(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgBind); !ok {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgDescribe); !ok {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgExecute); !ok {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgSync); !ok {
+			return
+		}
+		_ = peer.WriteMessage(wire.MsgBindComplete, nil)
+		_ = peer.RowDescription([]wire.ColumnDescription{
+			{Name: "b", TypeOID: 23, TypeLen: 4, TypeMod: -1, Format: 0},
+		})
+		_ = peer.DataRow([][]byte{[]byte("4")})
+		_ = peer.CommandComplete("CALL")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	value := int64(0)
+	out, err := newOutArgument(sql.Out{Dest: &value})
+	if err != nil {
+		t.Fatalf("newOutArgument: %v", err)
+	}
+	prepared := &stmt{conn: physical, query: "CALL p()"}
+	if _, err := prepared.execRoutineWithOutputs(context.Background(), nil, []outArgument{out}); err != nil {
+		t.Fatalf("execRoutineWithOutputs: %v", err)
+	}
+	if value != 4 {
+		t.Errorf("output = %d, want 4", value)
 	}
 }

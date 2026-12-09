@@ -112,3 +112,28 @@ func TestBinaryTimeThroughRows(t *testing.T) {
 		t.Errorf("time value = %q, want 01:02:03", got)
 	}
 }
+
+// TestTimeValueAdapters pins the driver.Value adapters: a malformed payload is
+// reported as "no value" instead of a zero value, and the timetz names dispatch
+// to the zone-bearing decoder.
+func TestTimeValueAdapters(t *testing.T) {
+	if value, ok := timeValue([]byte{0}); ok || value != nil {
+		t.Fatalf("timeValue(short) = %#v, %v; want no value", value, ok)
+	}
+	if value, ok := timetzValue([]byte{0}); ok || value != nil {
+		t.Fatalf("timetzValue(short) = %#v, %v; want no value", value, ok)
+	}
+	value, ok := timetzValue(timetzPayload(0, 0))
+	if !ok || value != "00:00:00+00" {
+		t.Fatalf("timetzValue = %#v, %v; want 00:00:00+00", value, ok)
+	}
+	value, ok = timeOrTimetzValue(pgTypeTimetz, timetzPayload(3_723_000_000, -19_800))
+	if !ok || value != "01:02:03+05:30" {
+		t.Fatalf("timeOrTimetzValue = %#v, %v; want the zoned text", value, ok)
+	}
+	// A 12-byte timetz whose time component is malformed is rejected, not
+	// decoded with a missing clock.
+	if value, ok := timetzBinaryValue(timetzPayload(microsPerDayTime+1, 0)); ok || value != "" {
+		t.Errorf("timetzBinaryValue(out-of-range time) = %q, %v; want no value", value, ok)
+	}
+}

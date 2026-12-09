@@ -21,6 +21,14 @@ func intervalPayload(micros int64, days, months int32) []byte {
 	return data
 }
 
+// TestIntervalValueAdapterRejectsMalformed pins the driver.Value adapter: a
+// malformed layout reports no value instead of an empty interval.
+func TestIntervalValueAdapterRejectsMalformed(t *testing.T) {
+	if value, ok := intervalValue(nil); ok || value != nil {
+		t.Fatalf("intervalValue(nil) = %#v, %v; want no value", value, ok)
+	}
+}
+
 func TestIntervalBinaryMatchesText(t *testing.T) {
 	fourHoursFiveMinutesSix := int64(4*60*60+5*60+6) * microsPerSecond
 	cases := []struct {

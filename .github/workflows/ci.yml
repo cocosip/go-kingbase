@@ -62,7 +62,7 @@ jobs:
         run: |
           total=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/%/, "", $3); print $3}')
           echo "total coverage: ${total}%"
-          awk -v got="$total" 'BEGIN { if (got + 0 < 70) { printf "coverage %.1f%% is below the 70%% floor\n", got; exit 1 } }'
+          awk -v got="$total" 'BEGIN { if (got + 0 < 90) { printf "coverage %.1f%% is below the 90%% floor\n", got; exit 1 } }'
       - name: Upload coverage
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
         uses: actions/upload-artifact@v7

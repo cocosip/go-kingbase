@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -141,5 +142,29 @@ func TestCancelShortensLateDeadline(t *testing.T) {
 	_ = rows.Close()
 	if physical.netConn != nil {
 		t.Error("connection was not retired after cancellation")
+	}
+}
+
+// sessionCovDeadlineRecorder records the deadline startCancel installs.
+type sessionCovDeadlineRecorder struct {
+	net.Conn
+	deadline time.Time
+	set      bool
+}
+
+func (r *sessionCovDeadlineRecorder) SetDeadline(deadline time.Time) error {
+	r.deadline = deadline
+	r.set = true
+	return nil
+}
+
+// TestStartCancelWithoutBackendKey proves a session with no usable cancel key
+// interrupts the blocked read immediately instead of waiting out the window.
+func TestStartCancelWithoutBackendKey(t *testing.T) {
+	recorder := &sessionCovDeadlineRecorder{}
+	physical := &conn{backendPID: 0, backendSecret: 0}
+	physical.startCancel(recorder, time.Time{})
+	if !recorder.set || !recorder.deadline.Equal(time.Unix(1, 0)) {
+		t.Fatalf("deadline = %v (set %v), want the immediate deadline", recorder.deadline, recorder.set)
 	}
 }

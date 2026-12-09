@@ -633,3 +633,265 @@ func TestCatalogCaptureReplay(t *testing.T) {
 		t.Errorf("catalogStatus = %d, want full", physical.catalogStatus)
 	}
 }
+
+func TestCatalogProbeFailureBranches(t *testing.T) {
+	cases := []struct {
+		name   string
+		script func(peer *testpeer.Conn)
+		want   []string
+	}{
+		{
+			name: "sys probe permission",
+			script: func(peer *testpeer.Conn) {
+				if !serveCatalogProbe(peer, "pg_catalog.pg_type", "42P01") {
+					return
+				}
+				if !serveCatalogProbe(peer, "sys_catalog.sys_type", "42501") {
+					return
+				}
+			},
+			want: []string{"type catalog", "42501"},
+		},
+		{
+			name: "names probe permission",
+			script: func(peer *testpeer.Conn) {
+				if !serveCatalogProbe(peer, "pg_catalog.pg_type", "42703") ||
+					!serveCatalogProbe(peer, "sys_catalog.sys_type", "42P01") {
+					return
+				}
+				_ = serveCatalogProbe(peer, "pg_catalog.pg_type", "42501")
+			},
+			want: []string{"type catalog", "42501"},
+		},
+		{
+			name: "row read error",
+			script: func(peer *testpeer.Conn) {
+				if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+					return
+				}
+				_ = peer.RowDescription(testpeer.CatalogColumns())
+				_ = peer.ErrorResponse(
+					wire.ErrorField{Code: wire.ErrorSeverity, Value: testSeverityFatal},
+					wire.ErrorField{Code: wire.ErrorCode, Value: "57014"},
+					wire.ErrorField{Code: wire.ErrorMessage, Value: "canceling statement"},
+				)
+				_ = peer.ReadyForQuery(wire.StatusIdle)
+			},
+			want: []string{"read type catalog"},
+		},
+		{
+			name: "close error",
+			script: func(peer *testpeer.Conn) {
+				if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+					return
+				}
+				_ = peer.RowDescription(testpeer.CatalogColumns())
+				_ = peer.DataRow(testpeer.CatalogRows()[0])
+				_ = peer.CommandComplete("SELECT 1")
+				// A pending second result set ends the read at io.EOF, so the
+				// failure below belongs to Close.
+				_ = peer.RowDescription(testpeer.CatalogColumns())
+				_ = peer.ErrorResponse(
+					wire.ErrorField{Code: wire.ErrorSeverity, Value: testSeverityFatal},
+					wire.ErrorField{Code: wire.ErrorCode, Value: "57014"},
+					wire.ErrorField{Code: wire.ErrorMessage, Value: "canceling statement"},
+				)
+				_ = peer.ReadyForQuery(wire.StatusIdle)
+			},
+			want: []string{"load type catalog"},
+		},
+		{
+			name: "names fill error",
+			script: func(peer *testpeer.Conn) {
+				if !serveCatalogProbe(peer, "pg_catalog.pg_type", "42703") ||
+					!serveCatalogProbe(peer, "sys_catalog.sys_type", "42P01") {
+					return
+				}
+				if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+					return
+				}
+				_ = peer.RowDescription([]wire.ColumnDescription{
+					{Name: "oid", TypeOID: 26, TypeLen: 4, TypeMod: -1, Format: 0},
+					{Name: "typname", TypeOID: 25, TypeLen: -1, TypeMod: -1, Format: 0},
+				})
+				_ = peer.DataRow([][]byte{[]byte("20"), nil})
+				_ = peer.CommandComplete("SELECT 1")
+				_ = peer.ReadyForQuery(wire.StatusIdle)
+			},
+			want: []string{"read type catalog", "NULL type name"},
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+				peer.DisableAutoCatalog()
+				if _, err := peer.ReadStartup(); err != nil {
+					return
+				}
+				if err := peer.StartupOK(nil); err != nil {
+					return
+				}
+				testCase.script(peer)
+			})
+			_, err := connectPeer(t, srv, "")
+			if err == nil {
+				t.Fatalf("Connect succeeded, want an error containing %v", testCase.want)
+			}
+			for _, want := range testCase.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("Connect error = %v, want %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestCatalogFillBranches(t *testing.T) {
+	catalog := &typeCatalog{byOID: map[uint32]typeInfo{}, names: map[uint32]string{}}
+	if err := catalog.fill(&routineCovRows{errAt: 0, err: errors.New("boom")}, true); err == nil {
+		t.Error("fill accepted a row read error")
+	}
+
+	catalog = &typeCatalog{byOID: map[uint32]typeInfo{}, names: map[uint32]string{}}
+	err := catalog.fill(&routineCovRows{rows: [][]driver.Value{{int64(1), nil}}}, false)
+	if err == nil || !strings.Contains(err.Error(), "NULL type name") {
+		t.Errorf("fill(NULL name) error = %v, want a NULL-name rejection", err)
+	}
+
+	catalog = &typeCatalog{byOID: map[uint32]typeInfo{}, names: make(map[uint32]string, maxCatalogTypes)}
+	for i := 0; i < maxCatalogTypes; i++ {
+		catalog.names[uint32(i+1)] = "t"
+	}
+	err = catalog.fill(&routineCovRows{rows: [][]driver.Value{{int64(1), "t"}}}, false)
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Errorf("fill(oversized catalog) error = %v, want the entry limit", err)
+	}
+}
+
+func TestCatalogFillNameRejectsMalformedRows(t *testing.T) {
+	catalog := &typeCatalog{names: map[uint32]string{}}
+	if err := catalog.fillName([]driver.Value{int64(1), nil}, 1); err == nil {
+		t.Error("fillName accepted a NULL name")
+	}
+	if err := catalog.fillName([]driver.Value{int64(1), ""}, 1); err == nil {
+		t.Error("fillName accepted an empty name")
+	}
+	catalog.names[1] = "t"
+	if err := catalog.fillName([]driver.Value{int64(1), "t"}, 1); err == nil {
+		t.Error("fillName accepted a duplicate OID")
+	}
+}
+
+func TestCatalogFillTypeRejectsMalformedLinks(t *testing.T) {
+	base := func() []driver.Value {
+		return []driver.Value{
+			int64(1), "pg_catalog", "t", "b", int64(4),
+			int64(0), int64(0), int64(0), ",",
+		}
+	}
+	cases := []struct {
+		name  string
+		index int
+		value driver.Value
+		want  string
+	}{
+		{"base type", 5, "x", "base type"},
+		{"element type", 6, "x", "element type"},
+		{"relation", 7, "x", "relation"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			dest := base()
+			dest[testCase.index] = testCase.value
+			catalog := &typeCatalog{byOID: map[uint32]typeInfo{}}
+			err := catalog.fillType(dest, 1)
+			if err == nil || !strings.Contains(err.Error(), testCase.want) {
+				t.Fatalf("fillType error = %v, want %q", err, testCase.want)
+			}
+		})
+	}
+}
+
+func TestCatalogConverters(t *testing.T) {
+	intCases := []struct {
+		value   driver.Value
+		want    int64
+		wantErr bool
+	}{
+		{int64(7), 7, false},
+		{"8", 8, false},
+		{[]byte("9"), 9, false},
+		{int32(1), 0, true},
+		{nil, 0, true},
+		{"x", 0, true},
+	}
+	for _, testCase := range intCases {
+		got, err := catalogInt(testCase.value)
+		if testCase.wantErr {
+			if err == nil {
+				t.Errorf("catalogInt(%T) = %d, want an error", testCase.value, got)
+			}
+			continue
+		}
+		if err != nil || got != testCase.want {
+			t.Errorf("catalogInt(%T) = %d, %v, want %d", testCase.value, got, err, testCase.want)
+		}
+	}
+
+	stringCases := []struct {
+		value driver.Value
+		want  string
+	}{
+		{"x", "x"},
+		{[]byte("y"), "y"},
+		{int64(42), "42"},
+	}
+	for _, testCase := range stringCases {
+		if got := catalogString(testCase.value); got != testCase.want {
+			t.Errorf("catalogString(%T) = %q, want %q", testCase.value, got, testCase.want)
+		}
+	}
+}
+
+func TestCatalogLookupBranches(t *testing.T) {
+	catalog := &typeCatalog{
+		byName:    map[string]uint32{"pg_catalog\x00int4": 23},
+		ambiguous: map[string]struct{}{"pg_catalog\x00dup": {}},
+	}
+	cases := []struct {
+		name      string
+		schema    string
+		typ       string
+		wantOID   uint32
+		wantFound bool
+	}{
+		{"empty schema", "", "int4", 0, false},
+		{"empty name", "pg_catalog", "", 0, false},
+		{"ambiguous", "pg_catalog", "dup", 0, false},
+		{"known", "pg_catalog", "int4", 23, true},
+		{"unknown", "app", "int4", 0, false},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			oid, found := catalog.lookup(testCase.schema, testCase.typ)
+			if oid != testCase.wantOID || found != testCase.wantFound {
+				t.Errorf("lookup(%q, %q) = %d/%t, want %d/%t",
+					testCase.schema, testCase.typ, oid, found, testCase.wantOID, testCase.wantFound)
+			}
+		})
+	}
+}
+
+func TestColumnMissingErrorClassification(t *testing.T) {
+	if columnMissingError(errors.New("boom")) {
+		t.Error("a plain error was classified as a missing column")
+	}
+	for _, code := range []string{"42703", "42883"} {
+		if !columnMissingError(&Error{Code: code}) {
+			t.Errorf("SQLSTATE %s was not classified as a missing column", code)
+		}
+	}
+	if columnMissingError(&Error{Code: "42P01"}) {
+		t.Error("a missing relation was classified as a missing column")
+	}
+}

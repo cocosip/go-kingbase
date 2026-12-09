@@ -179,3 +179,19 @@ func TestWrapperValuers(t *testing.T) {
 		}
 	}
 }
+
+// TestWrapperScanUnboundedStrings covers the two unbounded string wrappers the
+// scan table above does not reach.
+func TestWrapperScanUnboundedStrings(t *testing.T) {
+	var maxValue VarCharMax
+	if err := maxValue.Scan("wide"); err != nil || maxValue != "wide" {
+		t.Errorf("VarCharMax.Scan(string) = %q, %v", maxValue, err)
+	}
+	if err := maxValue.Scan(nil); err == nil {
+		t.Error("VarCharMax.Scan(nil) succeeded")
+	}
+	var nv NVarCharMax
+	if err := nv.Scan([]byte("unicode")); err != nil || nv != "unicode" {
+		t.Errorf("NVarCharMax.Scan([]byte) = %q, %v", nv, err)
+	}
+}

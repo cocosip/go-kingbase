@@ -221,3 +221,36 @@ func TestResetSessionReportsBadConn(t *testing.T) {
 		t.Error("connection was not retired after a failed reset")
 	}
 }
+
+// TestResetSessionStaysInTransaction proves a rollback that leaves the session
+// non-idle retires the connection instead of pooling it.
+func TestResetSessionStaysInTransaction(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.CommandComplete(testBeginSQL)
+		_ = peer.ReadyForQuery(wire.StatusInTransaction)
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.CommandComplete("ROLLBACK")
+		_ = peer.ReadyForQuery(wire.StatusInTransaction)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if _, err := physical.ExecContext(context.Background(), testBeginSQL, nil); err != nil {
+		t.Fatalf("BEGIN: %v", err)
+	}
+	if err := physical.ResetSession(context.Background()); !errors.Is(err, driver.ErrBadConn) {
+		t.Fatalf("ResetSession = %v, want driver.ErrBadConn", err)
+	}
+	if physical.netConn != nil {
+		t.Fatal("a reset that left the transaction open did not retire the connection")
+	}
+}

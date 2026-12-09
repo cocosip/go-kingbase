@@ -25,6 +25,31 @@ func numericPayload(weight int, sign uint16, dscale int, digits ...int) []byte {
 	return data
 }
 
+// TestNumericGroupBounds covers the group lookup's in-range answer and both
+// padded answers, plus the zero text with and without a scale.
+func TestNumericGroupBounds(t *testing.T) {
+	digits := []int{7}
+	for _, testCase := range []struct {
+		name     string
+		exponent int
+		want     int
+	}{
+		{"omitted trailing group", 1, 0},
+		{"omitted leading group", -1, 0},
+		{"present group", 0, 7},
+	} {
+		if got := numericGroup(digits, 0, testCase.exponent); got != testCase.want {
+			t.Errorf("%s: numericGroup = %d, want %d", testCase.name, got, testCase.want)
+		}
+	}
+	if got := zeroNumericText(0); got != "0" {
+		t.Errorf("zeroNumericText(0) = %q, want 0", got)
+	}
+	if got := zeroNumericText(2); got != "0.00" {
+		t.Errorf("zeroNumericText(2) = %q, want 0.00", got)
+	}
+}
+
 func TestNumericBinaryMatchesText(t *testing.T) {
 	cases := []struct {
 		name   string

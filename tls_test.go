@@ -293,3 +293,79 @@ func TestVerifyCARequiresRootCertificate(t *testing.T) {
 		t.Fatalf("tlsConfig error = %v, want a missing sslrootcert rejection", err)
 	}
 }
+
+func TestTLSConfigRejectsUnreadableMaterial(t *testing.T) {
+	certPath := writeTempFile(t, "bad.crt", []byte("not a certificate"), 0o644)
+	keyPath := writeTempFile(t, "bad.key", []byte("not a key"), 0o600)
+	if _, err := tlsConfig(&Config{SSLMode: SSLRequire, SSLCert: certPath, SSLKey: keyPath}); err == nil ||
+		!strings.Contains(err.Error(), "load client certificate") {
+		t.Fatalf("tlsConfig(bad key pair) = %v, want a load-certificate error", err)
+	}
+	rootPath := writeTempFile(t, "bad-ca.pem", []byte("not a certificate"), 0o644)
+	if _, err := tlsConfig(&Config{SSLMode: SSLVerifyFull, SSLRootCert: rootPath}); err == nil ||
+		!strings.Contains(err.Error(), "contains no certificates") {
+		t.Fatalf("tlsConfig(bad root) = %v, want a no-certificates error", err)
+	}
+}
+
+func TestVerifyChainOnly(t *testing.T) {
+	ca := newTestCA(t)
+	other := newTestCA(t)
+	// An empty pool keeps the chain verification failing while the peer
+	// certificates still exercise the intermediate-pool population.
+	roots := x509.NewCertPool()
+	verify := verifyChainOnly(roots)
+	if err := verify(tls.ConnectionState{}); err == nil ||
+		!strings.Contains(err.Error(), "no certificate") {
+		t.Fatalf("verifyChainOnly(no peers) = %v, want a no-certificate error", err)
+	}
+	// A chain with an intermediate exercises the intermediate-pool population
+	// and then fails because the leaf is a CA certificate, not a server one.
+	state := tls.ConnectionState{PeerCertificates: []*x509.Certificate{ca.cert, other.cert}}
+	if err := verify(state); err == nil || !strings.Contains(err.Error(), "verify server certificate") {
+		t.Fatalf("verifyChainOnly(untrusted chain) = %v, want a verification error", err)
+	}
+}
+
+func TestNegotiateTLSErrors(t *testing.T) {
+	cases := []struct {
+		name       string
+		reply      []byte
+		closeEarly bool
+		closeAfter bool
+		want       string
+	}{
+		{name: "send failure", closeEarly: true, want: "send TLS request"},
+		{name: "server rejects", reply: []byte{'E'}, want: "rejected the TLS request"},
+		{name: "unexpected reply", reply: []byte{'X'}, want: "unexpected TLS negotiation reply"},
+		{name: "read failure", closeAfter: true, want: "TLS negotiation"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			physical := &conn{cfg: &Config{SSLMode: SSLRequire}, netConn: client}
+			go func() {
+				if tc.closeEarly {
+					_ = server.Close()
+					return
+				}
+				request := make([]byte, 8)
+				if _, err := io.ReadFull(server, request); err != nil {
+					_ = server.Close()
+					return
+				}
+				if tc.closeAfter {
+					_ = server.Close()
+					return
+				}
+				_, _ = server.Write(tc.reply)
+				_ = server.Close()
+			}()
+			err := physical.negotiateTLS(context.Background(), testHostName)
+			_ = client.Close()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("negotiateTLS = %v, want containing %q", err, tc.want)
+			}
+		})
+	}
+}
