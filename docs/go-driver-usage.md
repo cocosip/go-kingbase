@@ -195,7 +195,8 @@ stmt.ExecContext(ctx) // finish the stream
 `CopyIn` requires a transaction. `CopyInBinary` encodes each value from the storage type the
 qualified catalog reports: a domain borrows its base type, the mode scalar family is covered
 (signed/unsigned `tinyint`, `bit`, microsecond or SQL Server 100 ns `time`, session-zoned mode
-`timestamp`, plain-wall-clock `datetime`, uuid/json/jsonb and the PG builtins), and a column with no
+`timestamp`, plain-wall-clock `datetime` and eight-byte mode `date`, uuid/json/jsonb and the PG
+builtins), and a column with no
 encoder (`numeric`, `interval`, `rowversion`, arrays, unknown schemas) fails at prepare. `Query`/`Exec`
 reject the row-framed COPY forms before sending anything, because only the helper owns the import
 stream.
@@ -245,7 +246,9 @@ metadata, err := kingbase.ConnectionMetadata(conn)   // conn is a pinned *sql.Co
 
 Notices are delivered to `Config.NoticeHandler` (`Notice{Severity, Code, Message}`); the default
 discards them instead of writing to stderr, and a handler must not issue a command on the same
-connection. A listener that overflows its bounded queue drops the session, reports the gap with
+connection. A handler that panics ends the session it was reading (the panic reaches the caller of a
+command; on a `Listener` reader it is reported by `Next` instead of crashing the process). A listener
+that overflows its bounded queue drops the session, reports the gap with
 `ErrNotificationGap` (a zero `Notification` marks it) and never grows memory or blocks the protocol
 reader; reconnect cannot replay what was missed.
 

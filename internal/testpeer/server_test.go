@@ -81,3 +81,26 @@ func TestCloseDrainsPendingMessage(t *testing.T) {
 	}()
 	srv.Close()
 }
+
+// TestCloseInterruptsSilentClient proves a client that never sends a packet
+// cannot hold Close for the whole cancel window.
+func TestCloseInterruptsSilentClient(t *testing.T) {
+	srv := Start(t, func(*Conn) {
+		t.Error("silent client reached the handler")
+	})
+	conn, err := net.Dial("tcp", srv.Addr())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	done := make(chan struct{})
+	go func() {
+		srv.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close blocked on a silent client")
+	}
+}

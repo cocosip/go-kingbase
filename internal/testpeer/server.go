@@ -33,7 +33,10 @@ type Server struct {
 	once     sync.Once
 	mu       sync.Mutex
 	conns    map[*Conn]struct{}
-	closed   bool
+	// pending holds accepted connections that are still being peeked for a
+	// cancel request, so Close can interrupt a silent client.
+	pending map[net.Conn]struct{}
+	closed  bool
 }
 
 // Start listens on a loopback ephemeral TCP port and serves connections with
@@ -49,7 +52,7 @@ func StartAt(t testing.TB, network, address string, handler func(*Conn)) *Server
 	if err != nil {
 		t.Fatalf("testpeer: listen: %v", err)
 	}
-	s := &Server{ln: ln, handler: handler, conns: make(map[*Conn]struct{})}
+	s := &Server{ln: ln, handler: handler, conns: make(map[*Conn]struct{}), pending: make(map[net.Conn]struct{})}
 	s.wg.Add(1)
 	go s.serve(t)
 	t.Cleanup(s.Close)
@@ -63,7 +66,21 @@ func (s *Server) serve(t testing.TB) {
 		if err != nil {
 			return
 		}
-		conn, pid, secret, cancel := peekCancel(conn)
+		// Register the raw connection before the peek: a silent client can hold
+		// it for the whole cancel window, and Close must be able to interrupt it.
+		s.mu.Lock()
+		s.pending[conn] = struct{}{}
+		closed := s.closed
+		s.mu.Unlock()
+		if closed {
+			_ = conn.Close()
+			return
+		}
+		raw := conn
+		conn, pid, secret, cancel := peekCancel(raw)
+		s.mu.Lock()
+		delete(s.pending, raw)
+		s.mu.Unlock()
 		if cancel {
 			s.mu.Lock()
 			hook := s.onCancel
@@ -140,6 +157,9 @@ func (s *Server) Close() {
 	s.mu.Lock()
 	for peer := range s.conns {
 		_ = peer.conn.Close()
+	}
+	for conn := range s.pending {
+		_ = conn.Close()
 	}
 	s.mu.Unlock()
 	<-done

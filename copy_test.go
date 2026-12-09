@@ -1054,7 +1054,7 @@ func TestCopyInBinaryKinds(t *testing.T) {
 		{ModePG, schemaPGCatalog, "varchar", -1, copyText},
 		{ModePG, schemaPGCatalog, pgTypeBytea, -1, copyBytea},
 		{ModePG, schemaPGCatalog, "date", 4, copyDateDays},
-		{ModePG, schemaPGCatalog, "date", 8, copyDateMicros},
+		{ModePG, schemaPGCatalog, "date", 8, copyTimestamp},
 		{ModePG, schemaPGCatalog, "timestamp", 8, copyTimestamp},
 		{ModePG, schemaPGCatalog, pgTypeTimestamptz, 8, copyTimestamptz},
 		{ModePG, schemaPGCatalog, pgTypeTime, 8, copyTime},
@@ -1317,13 +1317,20 @@ func TestCopyInBinaryTemporal(t *testing.T) {
 	if got := int64(binary.BigEndian.Uint64(stamp)); got != wantTime {
 		t.Errorf("timestamp micros = %d, want %d", got, wantTime)
 	}
-	// The eight-byte date form keeps the instant, not just the day.
-	zoned, err := encodeCopyBinaryValue(copyDateMicros, time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+	// The eight-byte date form stores date and time as a wall clock, like the
+	// text path, so it uses the plain timestamp encoder in both schemas.
+	if kind, ok := pgCatalogCopyKind("date", 8); !ok || kind != copyTimestamp {
+		t.Errorf("pg date typlen 8 = %v, %v, want the wall-clock encoder", kind, ok)
+	}
+	if kind, ok := sysCopyKind(ModeOracle, "date", 8); !ok || kind != copyTimestamp {
+		t.Errorf("oracle-mode date typlen 8 = %v, %v, want the wall-clock encoder", kind, ok)
+	}
+	zoned, err := encodeCopyBinaryValue(copyTimestamp, time.Date(2026, 1, 2, 3, 4, 5, 0, time.FixedZone("x", -5*3600)))
 	if err != nil {
 		t.Fatalf("encode eight-byte date: %v", err)
 	}
 	if got := int64(binary.BigEndian.Uint64(zoned)); got != wantTime {
-		t.Errorf("eight-byte date micros = %d, want %d", got, wantTime)
+		t.Errorf("eight-byte date micros = %d, want the caller's wall clock %d", got, wantTime)
 	}
 }
 

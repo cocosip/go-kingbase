@@ -41,7 +41,6 @@ const (
 	copyText
 	copyBytea
 	copyDateDays
-	copyDateMicros
 	copyTimestamp
 	copyTimestamptz
 	copyTime
@@ -77,8 +76,6 @@ func (k copyKind) String() string {
 		return "bytea"
 	case copyDateDays:
 		return "date"
-	case copyDateMicros:
-		return "date with time"
 	case copyTimestamp:
 		return "timestamp"
 	case copyTimestamptz:
@@ -159,7 +156,10 @@ func pgCatalogCopyKind(typname string, typlen int64) (copyKind, bool) {
 		return copyBytea, true
 	case "date":
 		if typlen == 8 {
-			return copyDateMicros, true
+			// The eight-byte form carries date and time as a wall clock, like
+			// the mode datetime: the text path writes the caller's fields with
+			// no zone, so the binary path must store the same stamp.
+			return copyTimestamp, true
 		}
 		return copyDateDays, true
 	case "timestamp":
@@ -240,7 +240,9 @@ func sysCopyKind(mode CompatibilityMode, typname string, typlen int64) (copyKind
 		}
 	case "date":
 		if typlen == 8 {
-			return copyDateMicros, true
+			// An Oracle-mode date has no zone; the text path writes its fields
+			// unchanged, so the binary path stores that wall clock too.
+			return copyTimestamp, true
 		}
 		return copyDateDays, true
 	}
@@ -448,7 +450,7 @@ func encodeCopyBinaryValueAt(kind copyKind, value any, location *time.Location) 
 			return nil, err
 		}
 		return append([]byte{1}, encoded...), nil
-	case copyDateDays, copyDateMicros, copyTimestamp, copyTimestamptz, copyTime, copyZonedTimestamp, copyTimeTicks:
+	case copyDateDays, copyTimestamp, copyTimestamptz, copyTime, copyZonedTimestamp, copyTimeTicks:
 		return encodeCopyTemporal(kind, value, location)
 	case copyUUID:
 		return encodeCopyBinaryUUID(value)
@@ -551,7 +553,7 @@ func encodeCopyTemporal(kind copyKind, value any, location *time.Location) ([]by
 	switch kind {
 	case copyDateDays:
 		return binary.BigEndian.AppendUint32(nil, uint32(int32(copyEpochDays(moment)))), nil
-	case copyDateMicros, copyTimestamptz:
+	case copyTimestamptz:
 		return binary.BigEndian.AppendUint64(nil, uint64(copyMicros(moment.UTC()))), nil
 	case copyTimestamp:
 		wall := time.Date(moment.Year(), moment.Month(), moment.Day(),

@@ -36,8 +36,9 @@ var ErrNotificationGap = errors.New("kingbase: notification queue overflow")
 // Listener owns one dedicated connection that has run LISTEN and delivers
 // asynchronous notifications through Next. Nothing is delivered until Next is
 // called, so the bounded queue is the only buffer. The session ends on Close,
-// server disconnect, overflow or an unexpected message; no command may be sent
-// once the reader starts, and a new Listener is needed to listen again.
+// server disconnect, overflow, a notification dropped during setup or an
+// unexpected message; no command may be sent once the reader starts, and a new
+// Listener is needed to listen again.
 type Listener struct {
 	conn     *conn
 	channels []string
@@ -99,10 +100,13 @@ func NewListener(ctx context.Context, cfg *Config, channels ...string) (*Listene
 	}
 	if connection.noticeDropped.Load() {
 		// A notification arrived while the subscription was still being
-		// established and could not be queued; the caller must not believe the
-		// stream is complete. Report it like a queue overflow.
+		// established and could not be queued. Messages cannot be replayed, so
+		// the session is retired exactly like a queue overflow: the caller gets
+		// the gap marker and ErrNotificationGap, then reconnects.
 		listener.lost = true
 		listener.err = ErrNotificationGap
+		listener.closeConn()
+		return listener, nil
 	}
 	go listener.read()
 	return listener, nil
@@ -168,6 +172,14 @@ func (l *Listener) closeConn() {
 // the wire, so a listener answers no commands after LISTEN.
 func (l *Listener) read() {
 	defer l.closeConn()
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			// A notice handler runs on this reader, where no caller exists to
+			// receive a re-panic; record it as the session's end instead of
+			// taking the process down.
+			l.fail(fmt.Errorf("kingbase: notice handler panicked: %v", recovered))
+		}
+	}()
 	for {
 		typ, payload, err := l.conn.reader.ReadMessage()
 		if err != nil {

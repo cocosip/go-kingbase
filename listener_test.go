@@ -492,4 +492,37 @@ func TestListenerReportsNotificationDuringSetup(t *testing.T) {
 	if _, err := listener.Next(ctx); !errors.Is(err, ErrNotificationGap) {
 		t.Fatalf("second Next error = %v, want ErrNotificationGap", err)
 	}
+	if listener.conn.netConn != nil {
+		t.Error("the session was not retired after a setup gap")
+	}
+}
+
+// TestListenerContainsNoticeHandlerPanic proves a panicking notice handler on
+// the listener reader ends the session instead of taking the process down.
+func TestListenerContainsNoticeHandlerPanic(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if !listenScript(peer) {
+			return
+		}
+		_ = peer.WriteMessage(wire.MsgNoticeResponse, wire.EncodeNoticeResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: "NOTICE"},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: "boom"},
+		))
+	})
+
+	cfg := peerConfig(t, srv, "")
+	cfg.NoticeHandler = func(Notice) { panic("handler boom") }
+	listener, err := NewListener(context.Background(), cfg, "news")
+	if err != nil {
+		t.Fatalf("NewListener: %v", err)
+	}
+	defer func() { _ = listener.Close() }()
+	ctx, cancel := listenContext(t)
+	defer cancel()
+	if _, err := listener.Next(ctx); err == nil || !strings.Contains(err.Error(), "panicked") {
+		t.Fatalf("Next error = %v, want the handler-panic diagnostic", err)
+	}
 }
