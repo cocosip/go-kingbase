@@ -62,8 +62,8 @@ func TestNewListenerValidatesConfiguration(t *testing.T) {
 		if seen["database"] != testUser {
 			peer.Errorf("startup database = %q, want the user name %q", seen["database"], testUser)
 		}
-		if seen["client_encoding"] != encodingUTF8 {
-			peer.Errorf("startup client_encoding = %q, want utf8", seen["client_encoding"])
+		if seen[startupEncoding] != encodingUTF8 {
+			peer.Errorf("startup client_encoding = %q, want utf8", seen[startupEncoding])
 		}
 		if err := peer.StartupOK(nil); err != nil {
 			return

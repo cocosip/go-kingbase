@@ -262,6 +262,13 @@ func (c *conn) handleAsync(typ wire.MsgType, payload []byte) (bool, error) {
 				return true, err
 			}
 		}
+		// The text date decoders understand ISO layouts only, so a mid-session
+		// style change retires the connection like a literal-mode change.
+		if strings.EqualFold(name, dateStyleParameter) {
+			if err := checkDateStyle(value); err != nil {
+				return true, err
+			}
+		}
 		if err := c.setParameter(name, value); err != nil {
 			return true, err
 		}

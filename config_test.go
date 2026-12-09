@@ -489,12 +489,11 @@ func TestConfigKeepAlives(t *testing.T) {
 		}
 	}
 
-	// An unset idle means the operating system default, which net.Dialer only
-	// honours for a negative value; passing zero would install Go's own
-	// 15-second probe interval instead.
+	// "keepalives on" with no idle enables probes with Go's default interval;
+	// a negative value would disable them, which is what keepalives=0 selects.
 	unsetIdle := mustParse(t, "user=alice keepalives=1")
-	if got := unsetIdle.keepAliveInterval(); got != netDialerDefaultKeepAlive {
-		t.Errorf("keepAliveInterval without keepalives_idle = %v, want the OS default %v", got, netDialerDefaultKeepAlive)
+	if got := unsetIdle.keepAliveInterval(); got != 0 {
+		t.Errorf("keepAliveInterval without keepalives_idle = %v, want 0 (Go's default probe interval)", got)
 	}
 	disabled := mustParse(t, "user=alice keepalives=0")
 	if got := disabled.keepAliveInterval(); got >= 0 {

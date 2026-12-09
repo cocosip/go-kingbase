@@ -87,3 +87,36 @@ func TestLexicalSettingChangeRetiresConnection(t *testing.T) {
 		t.Error("connection was not retired after a lexical setting change")
 	}
 }
+
+// TestDateStyleChangeRetiresConnection proves a mid-session non-ISO date style
+// retires the connection: the text decoders understand ISO layouts only.
+func TestDateStyleChangeRetiresConnection(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		if err := peer.WriteMessage(wire.MsgParameterStatus,
+			wire.EncodeParameterStatus("DateStyle", "SQL, DMY")); err != nil {
+			peer.Errorf("ParameterStatus: %v", err)
+			return
+		}
+		_ = peer.CommandComplete("SET")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if _, err := physical.ExecContext(context.Background(), "SET datestyle = 'SQL, DMY'", nil); err == nil ||
+		!strings.Contains(err.Error(), "DateStyle") {
+		t.Fatalf("Exec error = %v, want an unsupported DateStyle diagnostic", err)
+	}
+	if physical.netConn != nil {
+		t.Error("connection was not retired after a date style change")
+	}
+}

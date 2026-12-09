@@ -328,6 +328,7 @@ func startupParameters(cfg *Config) [][2]string {
 		[2]string{startupUser, cfg.User},
 		[2]string{startupDatabase, cfg.Database},
 		[2]string{startupEncoding, encodingUTF8},
+		[2]string{dateStyleParameter, "ISO"},
 	)
 	applicationName := cfg.ApplicationName
 	if applicationName == "" {
@@ -380,6 +381,19 @@ func checkStringLiteralMode(value string) error {
 	return fmt.Errorf("kingbase: session %s %s is not supported (only on)", stringLiteralParameter, boundedValue(value))
 }
 
+// dateStyleParameter selects the date rendering the text decoders understand:
+// every date/timestamp decoder accepts the ISO layouts only, and a no-argument
+// query returns text through the simple protocol.
+const dateStyleParameter = "DateStyle"
+
+// checkDateStyle accepts only the ISO date style.
+func checkDateStyle(value string) error {
+	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(value)), "ISO") {
+		return nil
+	}
+	return fmt.Errorf("kingbase: session %s %s is not supported (only ISO)", dateStyleParameter, boundedValue(value))
+}
+
 // validateStartup rejects startup states the driver cannot honour instead of
 // silently corrupting data.
 func (c *conn) validateStartup() error {
@@ -388,6 +402,11 @@ func (c *conn) validateStartup() error {
 	}
 	if literalMode, ok := c.parameter(stringLiteralParameter); ok {
 		if err := checkStringLiteralMode(literalMode); err != nil {
+			return err
+		}
+	}
+	if dateStyle, ok := c.parameter(dateStyleParameter); ok {
+		if err := checkDateStyle(dateStyle); err != nil {
 			return err
 		}
 	}

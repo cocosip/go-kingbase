@@ -68,7 +68,7 @@ no TLS fails until you pass `sslmode=disable`. The driver never falls back from 
 | `client_encoding` | `utf8` | `utf8` | only UTF8 is implemented, and it is verified against the server at connect |
 | `options` | startup options | — | passed as a startup parameter |
 | `search_path` | schema list | — | passed as a startup parameter |
-| `keepalives`, `keepalives_idle` | boolean, duration | `keepalives=true` | TCP keepalive tuning; `keepalives_interval`/`keepalives_count` are rejected (F-105). An unset idle keeps the operating system default; `keepalives_idle=0` is not "the OS default" |
+| `keepalives`, `keepalives_idle` | boolean, duration | `keepalives=true` | TCP keepalive tuning; `keepalives_interval`/`keepalives_count` are rejected (F-105). `keepalives=true` with no `keepalives_idle` probes with the driver's default interval; `keepalives_idle=0` selects the same default and `keepalives=0` disables probing |
 | `target_session_attrs` | `any`, `read-write`, `read-only` | `any` | opt-in multi-host target selection |
 | `binary_parameters` | boolean | `false` | send parameters in binary form where the target type is known |
 | `disable_prepared_binary_result` | boolean | `false` | keep prepared results in text form |
@@ -78,6 +78,12 @@ Unknown parameters fail at `sql.Open` instead of being ignored. The same names c
 environment with a `KINGBASE_` prefix (`KINGBASE_HOST`, `KINGBASE_PASSWORD`,
 `KINGBASE_SSLMODE`, …); an explicit DSN value always wins, and two aliases of one parameter that
 disagree are an error.
+
+Two session settings the text decoders depend on are requested and verified at connect: the driver
+sends `client_encoding=UTF8` and `DateStyle=ISO`. A session that reports another encoding or a
+non-ISO `DateStyle` (for example a role-level `SET datestyle = 'SQL, DMY'`) is rejected at connect
+with a named error, and a mid-session change retires the connection, because the date and timestamp
+results are decoded from ISO text.
 
 ### Programmatic configuration
 
@@ -199,6 +205,11 @@ hand-written `COPY ... FROM STDIN WITH (FORMAT 'csv')` forward each `Exec` argum
 caller owns the framing. The option is recognised as `FORMAT csv`, `FORMAT 'csv'`, `FORMAT "csv"` and
 the legacy `WITH CSV`/`WITH BINARY` spellings; an unknown format name is rejected before the statement
 is sent.
+
+When the driver frames the rows itself (no explicit `FORMAT`), it honours the statement's own
+framing options and fails closed where it cannot: a `DELIMITER` byte inside a value is escaped, a
+value equal to the declared `NULL` marker is rejected instead of importing as NULL, `DELIMITER`
+cannot be a backslash or a line break, and `ENCODING` must be UTF8.
 
 Export runs through `Query`:
 

@@ -155,7 +155,7 @@ compatibility_mode selects semantics; wire_protocol selects transport. There is 
 | application_name / fallback_application_name | string | empty | verify native-backend mechanism separately |
 | client_encoding | implemented encoding | UTF-8 | initially UTF8/UTF-8 only; reject unimplemented encodings |
 | options / search_path | string | unset | explicit runtime allowlist; backend-safe configuration, no value concatenation into SQL |
-| keepalives / keepalives_idle / keepalives_interval / keepalives_count | yes/no, seconds | enabled, OS default | P2 tuning; an unsupported platform value fails instead of being ignored |
+| keepalives / keepalives_idle / keepalives_interval / keepalives_count | yes/no, seconds | enabled, Go default probe interval | P2 tuning; an unsupported platform value fails instead of being ignored |
 | host list / target_session_attrs | host or port list / any, read-write, read-only | unset, any | P2 opt-in path: no protocol or port fallback, and an unverifiable target fails closed |
 
 ### 4.1 Parameter rules

@@ -152,11 +152,6 @@ func parseSSLMode(value string) (SSLMode, error) {
 	}
 }
 
-// netDialerDefaultKeepAlive is what net.Dialer uses for a zero KeepAlive. The
-// documented meaning of "keepalives on" is the operating system default, so the
-// driver hands the dialer this value instead of letting zero mean 15 seconds.
-const netDialerDefaultKeepAlive = -1
-
 // Config is a parsed connection configuration. ParseConfig returns an
 // immutable value: no later DSN, environment or server input mutates it.
 type Config struct {
@@ -337,13 +332,15 @@ func ParseConfig(dsn string) (*Config, error) {
 // its own explicit/environment decision, so prepare never re-reads KINGBASE_*
 // (doing so would let the environment overwrite an explicit DSN value, or even
 // downgrade TLS). Every public entry point calls prepare, so no path can skip a
-// check the parser enforces.
+// check the parser enforces. The explicit set is always rebuilt from the
+// configuration's own fields, so a caller that changes a parsed field is
+// validated exactly as if it had supplied that field initially.
 func (c *Config) prepare() error {
-	explicit := make(map[paramKind]bool, 8)
+	explicit := make(map[paramKind]bool, 16)
+	// The caller's own fields win over the environment, exactly as a DSN value
+	// does; the environment only fills what is still absent.
+	c.markExplicitFields(explicit)
 	if !c.parsed {
-		// The caller's own fields win over the environment, exactly as a DSN
-		// value does; the environment only fills what is still absent.
-		c.markExplicitFields(explicit)
 		if err := c.applyEnvironment(explicit); err != nil {
 			return err
 		}
@@ -357,6 +354,11 @@ func (c *Config) prepare() error {
 	}
 	if c.KeepAlivesIdle < 0 {
 		return fmt.Errorf("kingbase: keepalives_idle must not be negative")
+	}
+	if c.ConnectTimeout < 0 {
+		// A negative budget would silently remove the whole-connect ceiling;
+		// the DSN path rejects it in apply().
+		return fmt.Errorf("kingbase: connect_timeout must not be negative")
 	}
 	if !isUTF8(c.ClientEncoding) {
 		// The DSN path rejects an unsupported encoding in apply(); the
@@ -404,7 +406,8 @@ func (c *Config) applyDefaults() {
 }
 
 // markExplicitFields records the caller-supplied fields so the environment
-// fallback cannot overwrite them and validation sees them as explicit.
+// fallback cannot overwrite them and validation sees them as explicit. A bool
+// field has no separate "unset" state, so only its true value marks it.
 func (c *Config) markExplicitFields(explicit map[paramKind]bool) {
 	if c.Host != "" || len(c.Hosts) > 0 {
 		explicit[paramHost] = true
@@ -454,6 +457,27 @@ func (c *Config) markExplicitFields(explicit map[paramKind]bool) {
 	if c.TargetSessionAttrs != TargetSessionAny {
 		explicit[paramTargetSessionAttrs] = true
 	}
+	if c.ClientEncoding != "" {
+		explicit[paramClientEncoding] = true
+	}
+	if c.KeepAlivesSet {
+		explicit[paramKeepalives] = true
+	}
+	if c.KeepAlivesIdle > 0 {
+		explicit[paramKeepalivesIdle] = true
+	}
+	if c.BinaryParameters {
+		explicit[paramBinaryParameters] = true
+	}
+	if c.DisablePreparedBinaryResult {
+		explicit[paramDisablePreparedBinaryResult] = true
+	}
+	if c.GetLastInsertID {
+		explicit[paramGetLastInsertID] = true
+	}
+	// WireProtocol has no unset state (WirePG is the zero value), so the
+	// environment may still fill it; a value the driver cannot honour then
+	// fails in validate() instead of changing behaviour silently.
 }
 
 // environmentPrefix marks the driver's fallback environment variables.
@@ -967,8 +991,13 @@ func parseURLDSN(dsn string) ([]parameter, error) {
 	// authority outright (IPv6 literals) or folds the whole list into one host
 	// and takes the last port, so the list is split here and replaced by a
 	// placeholder host before the rest of the URL is parsed.
-	if authority, hostPart, ok := splitURLAuthority(dsn); ok && strings.Contains(hostPart, ",") {
-		return parseURLListDSN(dsn, authority, hostPart)
+	if authority, hostPart, ok := splitURLAuthority(dsn); ok {
+		if strings.Contains(hostPart, ",") {
+			return parseURLListDSN(dsn, authority, hostPart)
+		}
+		if unbracketedIPv6(hostPart) {
+			return nil, fmt.Errorf("kingbase: invalid DSN URL: an IPv6 address must be bracketed")
+		}
 	}
 	u, err := url.Parse(dsn)
 	if err != nil {
@@ -1026,6 +1055,13 @@ func splitURLAuthority(dsn string) (authority, hostPart string, ok bool) {
 		hostPart = authority[at+1:]
 	}
 	return authority, hostPart, true
+}
+
+// unbracketedIPv6 reports a bare IPv6 literal in a URL authority, which the URL
+// parser would otherwise split at the last colon and accept as a bogus
+// host/port pair instead of rejecting.
+func unbracketedIPv6(hostPart string) bool {
+	return strings.Count(hostPart, ":") > 1 && !strings.HasPrefix(hostPart, "[")
 }
 
 // parseURLListDSN parses a URL whose authority carries a host list. The host
@@ -1127,6 +1163,13 @@ func splitHostPort(part string) (string, int, error) {
 		port, err := parseAuthorityPort(rest[1:], part)
 		return host, port, err
 	}
+	// A bare IPv6 literal without brackets is not a valid URL authority: the
+	// last colon would read as a port separator, so `::1` would become host
+	// ":" port 1. Reject any unbracketed element with more than one colon
+	// instead of treating address text as a port.
+	if strings.Count(part, ":") > 1 {
+		return "", 0, fmt.Errorf("kingbase: invalid host %q in the DSN URL (bracket IPv6 addresses)", part)
+	}
 	colon := strings.LastIndexByte(part, ':')
 	if colon < 0 {
 		if part == "" {
@@ -1134,9 +1177,6 @@ func splitHostPort(part string) (string, int, error) {
 		}
 		return part, 0, nil
 	}
-	// A bare IPv6 literal without brackets is not a valid URL authority, so a
-	// suffix that is not numeric means the caller wrote one: reject it rather
-	// than treating the address text as a port.
 	port, err := parseAuthorityPort(part[colon+1:], part)
 	if err != nil {
 		return "", 0, err

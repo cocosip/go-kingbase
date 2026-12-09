@@ -56,6 +56,9 @@ var (
 	// errCopyByteValue reports a raw byte slice in a row-framed COPY: without the
 	// target column type neither the literal nor the hex spelling is safe.
 	errCopyByteValue = errors.New("kingbase: a []byte value cannot be imported by a row-framed COPY; pass text as string, or use CopyInBinary/CopyInRawBinary for byte payloads")
+	// errCopyNullMarker reports a value that would be read as the statement's
+	// NULL marker, which the server matches against the raw field text.
+	errCopyNullMarker = errors.New("kingbase: a COPY value equals the statement's NULL marker and would import as NULL; change the value or the NULL option")
 	// errUnexpectedCopyResponse reports a COPY response on a command the driver
 	// did not start a copy stream for, so the payload cannot be consumed.
 	errUnexpectedCopyResponse = errors.New("kingbase: unexpected COPY response")
@@ -616,6 +619,14 @@ func (f *copyTextFraming) apply(option, value string) error {
 		if len(value) != 1 {
 			return fmt.Errorf("kingbase: COPY DELIMITER %s is not a single character", boundedValue(value))
 		}
+		switch value[0] {
+		case '\n', '\r':
+			return fmt.Errorf("kingbase: COPY DELIMITER %s cannot be a line break", boundedValue(value))
+		case '\\':
+			// Every escape starts with a backslash, so the driver could not
+			// represent a value that contains one under this delimiter.
+			return fmt.Errorf("kingbase: COPY DELIMITER %s cannot be a backslash", boundedValue(value))
+		}
 		f.delimiter = value[0]
 	case "null":
 		if value == "" {
@@ -634,7 +645,13 @@ func (f *copyTextFraming) apply(option, value string) error {
 		}
 	case "format":
 		// format is handled by copyFormatOption; the value is only a keyword.
-	case "encoding", "on_error", "freeze":
+	case "encoding":
+		if !isUTF8(value) {
+			// The driver always writes UTF-8, so a different stream encoding
+			// would make the server read the bytes under other rules.
+			return fmt.Errorf("kingbase: COPY ENCODING %s is not supported (only UTF8)", boundedValue(value))
+		}
+	case "on_error", "freeze":
 		// Accepted by the server and irrelevant to where a field ends.
 	}
 	return nil
@@ -1100,7 +1117,7 @@ func (ci *copyIn) ExecContext(ctx context.Context, args []driver.NamedValue) (dr
 		if i > 0 {
 			ci.buffer = append(ci.buffer, ci.framing.delimiter)
 		}
-		encoded, err := appendCopyValue(ci.buffer, ci.framing.null, arg.Value)
+		encoded, err := appendCopyValue(ci.buffer, ci.framing.null, ci.framing.delimiter, arg.Value)
 		if err != nil {
 			ci.abort(err)
 			_ = ci.complete()
@@ -1512,9 +1529,10 @@ func (ci *copyIn) rowsAffected() int64 {
 }
 
 // appendCopyValue renders one COPY text value with the statement's own NULL
-// marker; text and byte values escape the COPY control characters. A nil field
-// is never a visible string, so an empty string stays an empty field.
-func appendCopyValue(buf []byte, nullMarker string, value driver.Value) ([]byte, error) {
+// marker and delimiter; text and byte values escape the COPY control characters
+// and that delimiter. A nil field is never a visible string, so an empty string
+// stays an empty field.
+func appendCopyValue(buf []byte, nullMarker string, delimiter byte, value driver.Value) ([]byte, error) {
 	if value == nil {
 		// The marker is compared literally by the server, so it is written as
 		// configured rather than escaped as text.
@@ -1530,12 +1548,21 @@ func appendCopyValue(buf []byte, nullMarker string, value driver.Value) ([]byte,
 	if err != nil {
 		return nil, err
 	}
-	return appendCopyText(buf, text), nil
+	start := len(buf)
+	buf = appendCopyText(buf, text, delimiter)
+	// The server matches the NULL marker against the raw field text before it
+	// unescapes, so a field whose escaped form equals the marker would import
+	// as NULL. Reject it instead of silently losing the value.
+	if string(buf[start:]) == nullMarker {
+		return nil, errCopyNullMarker
+	}
+	return buf, nil
 }
 
 // appendCopyText escapes backslash, newline, carriage return and tab, which are
-// the COPY text-format metacharacters.
-func appendCopyText(buf, text []byte) []byte {
+// the COPY text-format metacharacters, plus the statement's delimiter so a value
+// can never end its field early.
+func appendCopyText(buf, text []byte, delimiter byte) []byte {
 	for _, c := range text {
 		switch c {
 		case '\\':
@@ -1547,6 +1574,9 @@ func appendCopyText(buf, text []byte) []byte {
 		case '\t':
 			buf = append(buf, '\\', 't')
 		default:
+			if c == delimiter {
+				buf = append(buf, '\\')
+			}
 			buf = append(buf, c)
 		}
 	}

@@ -566,11 +566,13 @@ func encodeCopyTemporal(kind copyKind, value any, location *time.Location) ([]by
 			moment.Hour(), moment.Minute(), moment.Second(), moment.Nanosecond(), zone)
 		return binary.BigEndian.AppendUint64(nil, uint64(copyMicros(wall.UTC()))), nil
 	case copyTimeTicks:
-		micros := (int64(moment.Hour())*int64(time.Hour) +
+		// SQL Server counts 100 ns ticks, so read the duration in nanoseconds
+		// instead of the microsecond rounding the other temporal kinds use.
+		nanos := int64(moment.Hour())*int64(time.Hour) +
 			int64(moment.Minute())*int64(time.Minute) +
 			int64(moment.Second())*int64(time.Second) +
-			int64(moment.Nanosecond())) / int64(time.Microsecond)
-		return binary.BigEndian.AppendUint64(nil, uint64(micros*10)), nil
+			int64(moment.Nanosecond())
+		return binary.BigEndian.AppendUint64(nil, uint64(nanos/100)), nil
 	default:
 		micros := (int64(moment.Hour())*int64(time.Hour) +
 			int64(moment.Minute())*int64(time.Minute) +

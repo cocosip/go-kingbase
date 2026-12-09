@@ -387,6 +387,146 @@ func TestCopyTextFramingRejectsUnsupportedHeader(t *testing.T) {
 	}
 }
 
+// TestCopyTextFramingEscapesDelimiterValue proves a value containing the
+// statement's own delimiter is escaped instead of ending its field early.
+func TestCopyTextFramingEscapesDelimiterValue(t *testing.T) {
+	var payload strings.Builder
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if !peerBegin(peer) {
+			return
+		}
+		if !peerCopyIn(peer, 2) {
+			return
+		}
+		data, _, failed, err := readCopyStream(peer)
+		if err != nil {
+			peer.Errorf("copy stream: %v", err)
+			return
+		}
+		if failed != "" {
+			peer.Errorf("copy failed: %q", failed)
+			return
+		}
+		payload.WriteString(data)
+		_ = peer.CommandComplete("COPY 1")
+		_ = peer.ReadyForQuery(wire.StatusInTransaction)
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.CommandComplete("COMMIT")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+
+	db := sql.OpenDB(&Connector{cfg: peerConfig(t, srv, "")})
+	defer func() { _ = db.Close() }()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	statement, err := tx.Prepare(`COPY t (a, b) FROM STDIN WITH (DELIMITER '|')`)
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	if _, err := statement.Exec("x|y", "z"); err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if _, err := statement.Exec(); err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	if err := statement.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	// The value's own '|' is escaped; the field separator stays bare.
+	if want := "x\\|y|z\n"; payload.String() != want {
+		t.Fatalf("copy payload = %q, want %q", payload.String(), want)
+	}
+}
+
+// TestCopyTextFramingRejectsNullMarkerValue proves a value equal to the
+// statement's NULL marker fails before it imports as NULL, because the server
+// matches the marker against the raw field text.
+func TestCopyTextFramingRejectsNullMarkerValue(t *testing.T) {
+	var failedReason string
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if !peerBegin(peer) {
+			return
+		}
+		if !peerCopyIn(peer, 1) {
+			return
+		}
+		_, _, failed, err := readCopyStream(peer)
+		if err != nil {
+			peer.Errorf("copy stream: %v", err)
+			return
+		}
+		failedReason = failed
+		_ = peer.ErrorResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: testSeverity},
+			wire.ErrorField{Code: wire.ErrorCode, Value: "57014"},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: "COPY aborted"},
+		)
+		_ = peer.ReadyForQuery(wire.StatusFailedTransaction)
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.CommandComplete("ROLLBACK")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	tx, err := physical.BeginTx(context.Background(), driver.TxOptions{})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	prepared, err := physical.PrepareContext(context.Background(), `COPY t (a) FROM STDIN WITH (NULL 'NULL')`)
+	if err != nil {
+		t.Fatalf("PrepareContext: %v", err)
+	}
+	ci := prepared.(*copyIn)
+	if _, err := ci.Exec([]driver.Value{"NULL"}); err == nil ||
+		!strings.Contains(err.Error(), "NULL marker") {
+		t.Fatalf("Exec error = %v, want a NULL-marker rejection", err)
+	}
+	if !strings.Contains(failedReason, "NULL marker") {
+		t.Errorf("CopyFail reason = %q, want the NULL-marker diagnostic", failedReason)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback after aborted COPY: %v", err)
+	}
+	_ = physical.Close()
+}
+
+// TestCopyTextFramingRejectsUnrepresentableOptions proves framing options the
+// driver cannot reproduce fail before the statement is sent.
+func TestCopyTextFramingRejectsUnrepresentableOptions(t *testing.T) {
+	for _, query := range []string{
+		`COPY t (a) FROM STDIN WITH (ENCODING 'LATIN1')`,
+		`COPY t (a) FROM STDIN WITH (DELIMITER E'\134')`,
+		`COPY t (a) FROM STDIN WITH (DELIMITER E'\n')`,
+	} {
+		if _, err := copyTextFramingOption(query); err == nil {
+			t.Errorf("copyTextFramingOption(%q) accepted an unrepresentable option", query)
+		}
+	}
+	if _, err := copyTextFramingOption(`COPY t (a) FROM STDIN WITH (ENCODING 'UTF8')`); err != nil {
+		t.Errorf("copyTextFramingOption(UTF8): %v", err)
+	}
+}
+
 // TestCopyInCloseAfterServerEndedStream proves Close reports the server's error
 // instead of writing CopyDone into a stream the server already ended.
 func TestCopyInCloseAfterServerEndedStream(t *testing.T) {
@@ -941,6 +1081,8 @@ func TestCopyInBinaryScalarEncodings(t *testing.T) {
 		{pgTypeTime, copyTime, time.Date(1, 1, 1, 3, 4, 5, 500_000_000, time.UTC), timeMicros},
 		{"time ticks", copyTimeTicks, time.Date(1, 1, 1, 3, 4, 5, 500_000_000, time.UTC),
 			binary.BigEndian.AppendUint64(nil, 11_045_500_000*10)},
+		{"time ticks sub-microsecond", copyTimeTicks, time.Date(1, 1, 1, 3, 4, 5, 1500, time.UTC),
+			binary.BigEndian.AppendUint64(nil, 110_450_000_015)},
 		{"uuid text", copyUUID, "deadbeef-0001-0002-0003-000400050607", uuidBytes},
 		{"uuid bytes", copyUUID, uuidBytes, uuidBytes},
 		{"json", copyJSON, `{"a":1}`, []byte(`{"a":1}`)},

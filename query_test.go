@@ -829,6 +829,103 @@ func TestNextResultSetTrailingError(t *testing.T) {
 	}
 	_ = physical.Close()
 }
+
+// TestNextResultSetSkipsColumnlessStatement proves advancing without draining
+// does not turn a column-less statement into an empty result set, so the set
+// after it is not read past.
+func TestNextResultSetSkipsColumnlessStatement(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.RowDescription(selectColumns()[:1])
+		_ = peer.DataRow([][]byte{[]byte("1")})
+		_ = peer.CommandComplete("SELECT 1")
+		_ = peer.CommandComplete("UPDATE 1")
+		_ = peer.RowDescription(selectColumns()[1:])
+		_ = peer.DataRow([][]byte{[]byte("two")})
+		_ = peer.CommandComplete("SELECT 1")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	result, err := physical.QueryContext(context.Background(), "SELECT 1; UPDATE t SET x = 1; SELECT 2", nil)
+	if err != nil {
+		t.Fatalf("QueryContext: %v", err)
+	}
+	dest := make([]driver.Value, 1)
+	if err := result.Next(dest); err != nil || dest[0] != int64(1) {
+		t.Fatalf("first row = %v, err %v", dest, err)
+	}
+	if err := result.(driver.RowsNextResultSet).NextResultSet(); err != nil {
+		t.Fatalf("NextResultSet: %v", err)
+	}
+	if names := result.Columns(); len(names) != 1 || names[0] != testColumnName {
+		t.Fatalf("columns after the column-less statement = %v, want [%s]", names, testColumnName)
+	}
+	dest = make([]driver.Value, 1)
+	if err := result.Next(dest); err != nil || dest[0] != "two" {
+		t.Fatalf("second set row = %v, err %v", dest, err)
+	}
+	if err := result.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	_ = physical.Close()
+}
+
+// TestNextResultSetReportsMidSetError proves a server error inside a result set
+// reaches a caller that advances result sets, not only one that drains rows.
+func TestNextResultSetReportsMidSetError(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.RowDescription(selectColumns()[:1])
+		_ = peer.DataRow([][]byte{[]byte("1")})
+		_ = peer.ErrorResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: testSeverity},
+			wire.ErrorField{Code: wire.ErrorCode, Value: "22012"},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: "division by zero"},
+		)
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	result, err := physical.QueryContext(context.Background(), "SELECT 1/0", nil)
+	if err != nil {
+		t.Fatalf("QueryContext: %v", err)
+	}
+	dest := make([]driver.Value, 1)
+	if err := result.Next(dest); err != nil {
+		t.Fatalf("first Next: %v", err)
+	}
+	var serverErr *Error
+	if err := result.Next(dest); !errors.As(err, &serverErr) || serverErr.Code != "22012" {
+		t.Fatalf("Next error = %v, want SQLSTATE 22012", err)
+	}
+	serverErr = nil
+	if err := result.(driver.RowsNextResultSet).NextResultSet(); !errors.As(err, &serverErr) || serverErr.Code != "22012" {
+		t.Fatalf("NextResultSet error = %v, want the same server error", err)
+	}
+	if err := result.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	_ = physical.Close()
+}
 func TestQueryContextDeadlineRetires(t *testing.T) {
 	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
 		if !startupOK(peer) {

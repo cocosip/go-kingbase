@@ -307,16 +307,16 @@ func withConnectTimeout(ctx context.Context, timeout time.Duration) (context.Con
 }
 
 // keepAliveInterval maps the configured keepalive policy onto net.Dialer,
-// where a negative value disables keepalives. The documented meaning of
-// "keepalives on" with no idle is the operating system default, and the dialer
-// only honours that for a negative value, so an unset idle must not pass zero
-// and turn into Go's own 15-second probe interval.
+// where a negative value disables keepalive probes and zero keeps Go's default
+// 15-second interval. "keepalives on" with no idle therefore maps to zero:
+// the dialer cannot be told to use the operating system default, and a
+// negative value would turn the documented default off.
 func (c *Config) keepAliveInterval() time.Duration {
 	if !c.KeepAlives {
 		return -1
 	}
 	if c.KeepAlivesIdle == 0 {
-		return netDialerDefaultKeepAlive
+		return 0
 	}
 	return c.KeepAlivesIdle
 }

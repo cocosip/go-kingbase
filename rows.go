@@ -28,7 +28,7 @@ type rows struct {
 	closed     bool
 	resultSets int
 	// pending reports that the response was already read past this set's
-	// completion, so the next set (possibly an empty one) is known to follow.
+	// completion, so the next set is known to follow.
 	pending        bool
 	pendingColumns []wire.ColumnDescription
 	// terminalErr is the server error that ended the response. It is reported
@@ -249,8 +249,10 @@ func (r *rows) Next(dest []driver.Value) error {
 			// Close. A following RowDescription becomes the pending set.
 			return r.finishResultSet()
 		case wire.MsgErrorResponse:
+			err := serverError(payload)
+			r.terminalErr = err
 			r.finished = true
-			return serverError(payload)
+			return err
 		case wire.MsgReadyForQuery:
 			r.finished = true
 			r.ready = true
@@ -402,13 +404,17 @@ func (r *rows) NextResultSet() error {
 			r.resultSets++
 			return nil
 		case wire.MsgCommandComplete, wire.MsgEmptyQueryResponse:
-			r.resetColumns(nil)
+			// A statement without columns (UPDATE, SET, DDL) is not a result
+			// set: keep reading, as finishResultSet does for a drained set, so
+			// a batch never announces a 0-column set the next statement reads
+			// past.
 			r.finished = true
-			r.resultSets++
-			return nil
+			continue
 		case wire.MsgErrorResponse:
+			err := serverError(payload)
+			r.terminalErr = err
 			r.finished = true
-			return serverError(payload)
+			return err
 		case wire.MsgReadyForQuery:
 			r.finished = true
 			r.ready = true

@@ -1,6 +1,7 @@
 package kingbase
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -102,7 +103,7 @@ func TestProgrammaticConfigFailsClosed(t *testing.T) {
 		{
 			name: "unsupported client encoding",
 			cfg:  &Config{Host: "h", Port: 5432, User: testUser, SSLMode: SSLDisable, ClientEncoding: "GBK"},
-			want: "client_encoding",
+			want: startupEncoding,
 		},
 		{
 			name: "out-of-range target session attrs",
@@ -205,5 +206,83 @@ func TestParseConfigURLAuthorityIPv6List(t *testing.T) {
 	endpoints := cfg.endpoints()
 	if len(endpoints) != 2 || endpoints[0].address != "[::1]:5432" || endpoints[1].address != "[2001:db8::1]:5433" {
 		t.Fatalf("endpoints = %v, want the two IPv6 addresses", endpoints)
+	}
+}
+
+// TestParseConfigURLRejectsUnbracketedIPv6 proves a bare literal is rejected
+// instead of being read as a bogus host/port pair.
+func TestParseConfigURLRejectsUnbracketedIPv6(t *testing.T) {
+	for _, dsn := range []string{
+		"kingbase://alice@::1/tenant",
+		"kingbase://alice@::1,host2:5432/tenant",
+	} {
+		if _, err := ParseConfig(dsn); err == nil {
+			t.Errorf("ParseConfig(%q) accepted an unbracketed IPv6 address", dsn)
+		}
+	}
+	cfg := mustParse(t, "kingbase://alice@[::1]:5432/db?sslmode=disable")
+	if cfg.Host != "::1" {
+		t.Errorf("Host = %q, want ::1 for the bracketed form", cfg.Host)
+	}
+}
+
+// TestNewConnectorKeepsBoolAndEncodingFieldsOverEnvironment proves the
+// environment fallback cannot flip a caller-supplied boolean, keepalive or
+// encoding field: those fields are marked explicit when they carry a value,
+// exactly as the DSN path treats them.
+func TestNewConnectorKeepsBoolAndEncodingFieldsOverEnvironment(t *testing.T) {
+	t.Setenv("KINGBASE_BINARYPARAMETERS", "no")
+	t.Setenv("KINGBASE_DISABLEPREPAREDBINARYRESULT", "no")
+	t.Setenv("KINGBASE_GETLASTINSERTID", "no")
+	t.Setenv("KINGBASE_KEEPALIVES", "no")
+	t.Setenv("KINGBASE_CLIENTENCODING", "gbk")
+
+	connector, err := NewConnector(&Config{
+		Host: "h", Port: 5432, User: "u", Database: "d",
+		SSLMode:                     SSLDisable,
+		KeepAlives:                  true,
+		KeepAlivesSet:               true,
+		BinaryParameters:            true,
+		DisablePreparedBinaryResult: true,
+		GetLastInsertID:             true,
+		ClientEncoding:              "UTF8",
+	})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	got := connector.Config()
+	if !got.BinaryParameters || !got.DisablePreparedBinaryResult || !got.GetLastInsertID {
+		t.Errorf("boolean fields = %v/%v/%v, want the caller's true values",
+			got.BinaryParameters, got.DisablePreparedBinaryResult, got.GetLastInsertID)
+	}
+	if !got.KeepAlives {
+		t.Error("KeepAlives = false, want the caller's true value")
+	}
+	if !isUTF8(got.ClientEncoding) {
+		t.Errorf("ClientEncoding = %q, want UTF8 rather than the environment's gbk", got.ClientEncoding)
+	}
+}
+
+// TestNewConnectorRejectsNegativeConnectTimeout proves the programmatic path
+// enforces the same non-negative budget contract as the DSN path.
+func TestNewConnectorRejectsNegativeConnectTimeout(t *testing.T) {
+	cfg := &Config{Host: "h", Port: 5432, User: "u", Database: "d", SSLMode: SSLDisable, ConnectTimeout: -1}
+	if _, err := NewConnector(cfg); err == nil || !strings.Contains(err.Error(), "connect_timeout") {
+		t.Fatalf("NewConnector = %v, want a connect_timeout rejection", err)
+	}
+}
+
+// TestParsedConfigMutationKeepsTLSGuard proves a field the caller changes after
+// ParseConfig is still validated: a unix socket must not silently downgrade an
+// explicit TLS mode to plaintext.
+func TestParsedConfigMutationKeepsTLSGuard(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix sockets are rejected on windows")
+	}
+	cfg := mustParse(t, "user=alice sslmode=verify-full sslrootcert=root.pem")
+	cfg.Host = "/var/run/kingbase"
+	cfg.Hosts = nil
+	if _, err := NewConnector(cfg); err == nil || !strings.Contains(err.Error(), "unix socket") {
+		t.Fatalf("NewConnector = %v, want the unix-socket TLS rejection", err)
 	}
 }

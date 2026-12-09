@@ -71,7 +71,7 @@ func TestConnectCleartextAuth(t *testing.T) {
 		if database := startupParam(params, "database"); database != testDatabase {
 			peer.Errorf("startup database = %q, want tenant", database)
 		}
-		if encoding := startupParam(params, "client_encoding"); encoding != encodingUTF8 {
+		if encoding := startupParam(params, startupEncoding); encoding != encodingUTF8 {
 			peer.Errorf("startup client_encoding = %q, want UTF8", encoding)
 		}
 		if err := peer.AuthenticateCleartext("secret"); err != nil {
@@ -79,7 +79,7 @@ func TestConnectCleartextAuth(t *testing.T) {
 			return
 		}
 		if err := peer.StartupOK([][2]string{
-			{"client_encoding", "UTF8"},
+			{startupEncoding, encodingUTF8},
 			{"server_version", testServerVersionText},
 			{testDatabaseMode, "oracle"},
 		}); err != nil {
@@ -155,6 +155,9 @@ func TestConnectStartupParameters(t *testing.T) {
 		}
 		if searchPath := startupParam(params, "search_path"); searchPath != testSearchPath {
 			peer.Errorf("search_path = %q, want public", searchPath)
+		}
+		if dateStyle := startupParam(params, "DateStyle"); dateStyle != "ISO" {
+			peer.Errorf("DateStyle = %q, want ISO", dateStyle)
 		}
 		if err := peer.StartupOK(nil); err != nil {
 			peer.Errorf("StartupOK: %v", err)
@@ -237,13 +240,47 @@ func TestConnectRejectsNonUTF8Encoding(t *testing.T) {
 		if _, err := peer.ReadStartup(); err != nil {
 			return
 		}
-		_ = peer.StartupOK([][2]string{{"client_encoding", "LATIN1"}})
+		_ = peer.StartupOK([][2]string{{startupEncoding, "LATIN1"}})
 	})
 
 	_, err := connectPeer(t, srv, "")
-	if err == nil || !strings.Contains(err.Error(), "client_encoding") {
+	if err == nil || !strings.Contains(err.Error(), startupEncoding) {
 		t.Fatalf("error = %v, want unsupported client_encoding error", err)
 	}
+}
+
+// TestConnectRejectsNonISODateStyle proves a session style the text decoders
+// cannot read is rejected at connect instead of failing on the first date.
+func TestConnectRejectsNonISODateStyle(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if _, err := peer.ReadStartup(); err != nil {
+			return
+		}
+		_ = peer.StartupOK([][2]string{{startupEncoding, encodingUTF8}, {dateStyleParameter, "SQL, DMY"}})
+	})
+
+	_, err := connectPeer(t, srv, "")
+	if err == nil || !strings.Contains(err.Error(), "DateStyle") {
+		t.Fatalf("error = %v, want unsupported DateStyle error", err)
+	}
+}
+
+// TestConnectAcceptsISODateStyle proves the requested ISO style passes startup
+// validation.
+func TestConnectAcceptsISODateStyle(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if _, err := peer.ReadStartup(); err != nil {
+			return
+		}
+		_ = peer.StartupOK([][2]string{{startupEncoding, encodingUTF8}, {dateStyleParameter, "ISO, MDY"}})
+		waitTerminate(peer)
+	})
+
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	_ = physical.Close()
 }
 
 func TestConnectContextDeadline(t *testing.T) {
@@ -777,7 +814,7 @@ func TestNonUTF8EncodingDiagnosticIsBounded(t *testing.T) {
 			peer.Errorf("read startup: %v", err)
 			return
 		}
-		if err := peer.StartupOK([][2]string{{"client_encoding", encoding}}); err != nil {
+		if err := peer.StartupOK([][2]string{{startupEncoding, encoding}}); err != nil {
 			peer.Errorf("StartupOK: %v", err)
 		}
 	})
@@ -787,7 +824,7 @@ func TestNonUTF8EncodingDiagnosticIsBounded(t *testing.T) {
 		t.Fatal("Connect accepted a non-UTF8 encoding")
 	}
 	message := err.Error()
-	if !strings.Contains(message, "client_encoding") {
+	if !strings.Contains(message, startupEncoding) {
 		t.Errorf("diagnostic = %q, want the rejected parameter named", message)
 	}
 	if len(message) > 512 {
