@@ -1,7 +1,7 @@
 # KingbaseES Go Driver — Architecture Design
 
 > Status: corrected requirements and interface contract; the initial PG-wire scope is implemented, M0–M4 are complete and one operator four-instance profile is **accepted (scope-limited)**; its exact build and driver revision live in the acceptance artifacts, not in this contract
-> Date: 2026-11-24 (status line refreshed 2026-11-26)
+> Date: 2026-11-24 (status line refreshed 2026-12-09)
 > Companion documents: [Usage and Configuration](go-driver-usage.md) · [Capability Matrix](go-driver-capabilities.md) · [Development Plan and Progress](go-driver-development.md)
 > Premise: an independent implementation, with no vendor implementation copied. Source inspection has informed this specification, so it is not evidence of a formal clean-room process. Vendor source and generated OID lists are research evidence, not live-server acceptance.
 > Implementation: the scaffold, connection/query/catalog/mode layers and the M4 quality items are committed and pass the offline suite ([progress tracker](go-driver-development.md)); the profile acceptance with its scope limits is recorded in the [live acceptance record](go-driver-development.md#94-accepted-profile-operator-four-mode-run-2026-11-26), and live TLS acceptance is deferred by operator decision (O8).
@@ -397,7 +397,7 @@ A command issued while a previous result set is still open finishes that result 
 
 Authentication is implemented offline for the initial PG targets: cleartext, MD5, SCRAM-SHA-256 with server-signature verification and the evidenced SM3 method (`internal/auth`, `internal/sm3`, scripted testpeer replay). Enable only implemented/verified message forms. GSS/SSPI, SCRAM-PLUS/channel binding and other extensions are deferred F-806, with explicit unsupported errors and no downgrade.
 
-SCRAM acceptance covers server nonce extension, duplicate/malformed attributes, bounded iteration count, salt/base64 failures, invalid signature and truncation. Bound message size and cryptographic work; never log secrets. V7 accepts each enabled method per product/profile.
+SCRAM acceptance covers server nonce extension, duplicate/malformed attributes, bounded iteration count, salt/base64 failures, invalid signature and truncation. Bound message size and cryptographic work; never log secrets. V7 accepts each enabled method per product/profile. The password is prepared before the SASL payload with the RFC 3454 mapping tables SASLprep relies on, and a password that is not valid UTF-8 or contains a prohibited code point is hashed as its raw bytes following the server rule; NFKC normalization and the bidirectional check stay dependency-limited deferrals (`internal/auth/scram.go`).
 
 For PG preserve sampled official Go R003/R004 semantics: require encrypts without hostname verification, but an explicitly configured existing sslrootcert enables CA-chain verification. Explicit missing trust material is an error here, not silently removed as in legacy code. verify-ca verifies chain; verify-full also verifies hostname/IP; disable requests no TLS. Use verify-ca/full when verification is required rather than relying on require's historical behaviour (R5). Never fall back from requested TLS to plaintext.
 

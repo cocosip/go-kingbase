@@ -14,8 +14,8 @@ A `database/sql` driver for KingbaseES, implemented independently in Go.
 
 ## Status
 
-Development against KingbaseES PG-wire (V9) deployments is in progress. The PG-wire
-implementation covers the initial scope (DSN/auth, catalog, query/binding,
+The driver is released as a `v0.1` series for KingbaseES PG-wire (V9) deployments.
+The PG-wire implementation covers the initial scope (DSN/auth, catalog, query/binding,
 mode-specific codecs, routine INOUT/`sql.Out` where the listener returns an
 output row, transactions, COPY IN and COPY OUT, cursors, listeners, metadata, generated IDs)
 and passes the offline suite plus a live acceptance harness. One deployment
@@ -70,7 +70,7 @@ go test -race ./...
 go test -tags=live ./... -run '^$'
 golangci-lint run --build-tags=live ./...
 gofmt -l .
-go mod tidy && git diff --exit-code
+go mod tidy -diff
 ```
 
 The driver is pure Go and release builds use `CGO_ENABLED=0`, but `go test -race` still requires
