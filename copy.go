@@ -44,6 +44,13 @@ var (
 	// errCopyOutWithoutData reports a COPY that completed without sending a
 	// payload, such as a server-side COPY to a file the driver does not inspect.
 	errCopyOutWithoutData = errors.New("kingbase: COPY completed without returning data; server-side COPY TO a file is not supported")
+	// errCopyToFile reports a server-side COPY ... TO a file or program, which
+	// returns no payload for the client to read.
+	errCopyToFile = errors.New("kingbase: server-side COPY ... TO a file or program is not supported; use COPY ... TO STDOUT and read the chunks through Query")
+	// errCopyInBroken reports a row Exec on a COPY stream that already failed.
+	// The connection is retired and part of the import may have reached the
+	// server, so it is a definite uncertainty rather than a retry-safe signal.
+	errCopyInBroken = errors.New("kingbase: COPY stream already failed; its outcome is unknown")
 	// errCopySourceUnsupported reports a COPY the driver cannot stream row by
 	// row because the server, not the caller, supplies the input.
 	errCopySourceUnsupported = errors.New("kingbase: only COPY ... FROM STDIN can be prepared; a server-side COPY FROM a file or program is not supported")
@@ -132,6 +139,23 @@ func isCopyOutStatement(query string) bool {
 	for i := 0; i+1 < len(tokens); i++ {
 		if tokens[i] == "to" {
 			return tokens[i+1] == "stdout"
+		}
+	}
+	return false
+}
+
+// isCopyToFileStatement reports a COPY ... TO <file|program> statement: it
+// writes on the server and never sends a payload the client could read.
+func isCopyToFileStatement(query string) bool {
+	if !isCopyStatement(query) {
+		return false
+	}
+	tokens := sqlKeywords(query)
+	for i := 0; i < len(tokens); i++ {
+		if tokens[i] == "to" {
+			// A destination literal or PROGRAM is not part of the keyword list,
+			// so the direction can be the last token.
+			return i+1 >= len(tokens) || tokens[i+1] != "stdout"
 		}
 	}
 	return false
@@ -877,6 +901,9 @@ func (r *copyOutRows) fail() {
 // connection. The COPY statement is sent immediately; the returned statement
 // accepts rows until Exec is called without values or Close.
 func (c *conn) prepareCopyIn(ctx context.Context, query string) (driver.Stmt, error) {
+	if isCopyToFileStatement(query) {
+		return nil, errCopyToFile
+	}
 	fromStdin, toStdout := copyDirection(query)
 	if toStdout {
 		return nil, errCopyOutPrepared
@@ -1137,7 +1164,10 @@ func (ci *copyIn) ExecContext(ctx context.Context, args []driver.NamedValue) (dr
 		return nil, errCopyInClosed
 	}
 	if ci.badConn() {
-		return nil, driver.ErrBadConn
+		// The COPY statement (and possibly earlier rows) already reached the
+		// server, so a retry could duplicate data; report the uncertainty
+		// instead of the retry-safe driver.ErrBadConn.
+		return nil, uncertain(errCopyInBroken)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

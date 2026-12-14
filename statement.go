@@ -236,6 +236,7 @@ func (s *stmt) Query(args []driver.Value) (driver.Rows, error) {
 
 // ExecContext runs the prepared statement with positional arguments.
 func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	s.conn.markSessionStateStatement(s.query)
 	args, outputs := extractOutArguments(args)
 	if len(outputs) > 0 {
 		return s.execRoutineWithOutputs(ctx, args, outputs)
@@ -283,6 +284,7 @@ func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (drive
 
 // QueryContext runs the prepared statement and returns rows.
 func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	s.conn.markSessionStateStatement(s.query)
 	// A sql.Out argument cannot be returned by a query, so it is rejected with
 	// the same error the cached path reports instead of reaching the encoder as
 	// an unknown parameter type.

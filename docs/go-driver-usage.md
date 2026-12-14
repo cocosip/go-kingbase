@@ -196,10 +196,12 @@ stmt.ExecContext(ctx) // finish the stream
 qualified catalog reports: a domain borrows its base type, the mode scalar family is covered
 (signed/unsigned `tinyint`, `bit`, microsecond or SQL Server 100 ns `time`, session-zoned mode
 `timestamp`, plain-wall-clock `datetime` and eight-byte mode `date`, uuid/json/jsonb and the PG
-builtins), and a column with no
-encoder (`numeric`, `interval`, `rowversion`, arrays, unknown schemas) fails at prepare. `Query`/`Exec`
-reject the row-framed COPY forms before sending anything, because only the helper owns the import
-stream.
+builtins), and a column with no encoder (`numeric`, `interval`, `rowversion`, arrays, unknown
+schemas) fails at prepare. The SQL Server-compatible listener stores its `timestamp` identity as
+`rowversion`, so that column is refused by the typed importer and decoded as opaque bytes when
+read. `Query`/`Exec` reject the row-framed COPY forms before sending anything, because only the
+helper owns the import stream; a server-side `COPY ... TO <file|program>` is refused with its own
+error because it returns no payload to the client.
 
 An explicit `FORMAT` turns an import into a payload stream: `CopyInRaw`, `CopyInRawBinary` and a
 hand-written `COPY ... FROM STDIN WITH (FORMAT 'csv')` forward each `Exec` argument unchanged, so the
@@ -244,6 +246,15 @@ err = listener.Close()
 metadata, err := kingbase.ConnectionMetadata(conn)   // conn is a pinned *sql.Conn
 ```
 
+Before a pooled connection is handed to the next user, the driver resets the session state it can
+see was created: an open or failed transaction is rolled back, and a statement that changed
+session state (`SET`/`RESET`, `LISTEN`/`UNLISTEN`, cursors, temporary tables, the session-scoped
+advisory-lock functions) makes the checkout run a baseline reset that restores the session
+authorization and settings, closes cursors, unlistens, releases session advisory locks, discards
+plans and drops temporary tables without deallocating prepared statements. State a server-side
+function changes outside the statement text the driver sends is not observable and is not
+detected.
+
 Notices are delivered to `Config.NoticeHandler` (`Notice{Severity, Code, Message}`); the default
 discards them instead of writing to stderr, and a handler must not issue a command on the same
 connection. A handler that panics ends the session it was reading (the panic reaches the caller of a
@@ -268,6 +279,31 @@ If a failure happened after a command may have reached the server, the driver re
 `*kingbase.UncertainError`, retires that physical connection and does not hand `driver.ErrBadConn`
 to `database/sql`, so the statement is never retried automatically. Treat it as "check the data,
 then decide".
+
+A row `Exec` on a COPY stream that already failed reports `*kingbase.UncertainError` as well: part
+of the import may have reached the server, so it is not a retry-safe `driver.ErrBadConn`.
+
+## Server-side limitations
+
+These are properties of the reference deployment (KingbaseES V009R001C010, one installation with
+four PG-wire instances on ports 54321–54324), confirmed against it on 2026-12-14. The driver fails
+closed where it can; the point of this table is that a caller must not plan around a server feature
+that is not there.
+
+| Area | What the deployment provides | What that means for the driver |
+|---|---|---|
+| Transport / protocol | All four modes answer the Kingbase PG-derived protocol; no native MySQL endpoint, no TDS endpoint | `wire_protocol=pg` only. `wire_protocol=mysql` is rejected before a port is dialled; MySQL/TDS clients cannot connect to 54322/54324 |
+| TLS | No TLS listener; every port rejects `sslmode=require` | Use `sslmode=disable` on this deployment. TLS trust policy is implemented and offline-proven, but no live TLS evidence exists (V8/O8), and there is no plaintext fallback |
+| Authentication | `sys_hba.conf` enables `scram-sha-256` only | Connections authenticate with SCRAM. Cleartext/MD5/SM3 are implemented and replayed offline, but stay unproven live because the deployment does not enable them |
+| Compatibility mode | `database_mode` is fixed at `initdb -m` and read-only at runtime; four modes means four instances/ports | `compatibility_mode` is a client declaration validated against the server report, never a mode switch. Ports 54321/54322/54323/54324 serve oracle/mysql/pg/sqlserver |
+| SQL Server mode | T-SQL subset: `IDENTITY`, `TOP`, `ISNULL`, `LEN`, `NVARCHAR` work; `GETDATE()`/`{fn now()}` and parts of the date-function set do not; bare `COMMIT`/`ROLLBACK` are rejected; the PG `ARRAY[]` literal is rejected; a `timestamp` column is `rowversion` | The mode profile renders `BEGIN/COMMIT/ROLLBACK TRANSACTION`, keeps `sql.Out` refused as an unverified form, and reports the array rejection from the server. Full T-SQL needs the separate V9R4 SQL Server distribution |
+| MySQL mode | `\|\|` is logical OR, not concatenation; `@@variable` is not supported | Write `concat()` for string concatenation and `version()`/`current_setting()` instead of `@@` variables; the driver does not translate either because that would rewrite caller SQL |
+| PG mode | The `sys_*` catalog views (for example `sys_user`) do not exist; use `pg_catalog` | The driver's catalog, identity and generated-ID queries are qualified `pg_catalog` queries, so metadata capture works in this mode |
+| Oracle mode | Unquoted identifiers are stored folded to lowercase, not uppercase | The driver never changes the spelling you send; quote identifiers or use lowercase consistently |
+| Type catalog | Per-mode catalog names differ (`sys.longtext`/`sys.blob`/`sys.uint4` vs `pg_catalog` builtins); MySQL `longtext`/`mediumtext`/`tinytext`/`blob` are domains over `text`/`bytea` | Values decode through the validated domain link as `string`/`[]byte`; the catalog is read at connect, so a type created later needs a new physical connection |
+| Typed binary COPY | Storage types without an encoder (`numeric`, `interval`, `rowversion`, arrays) exist in the modes | `CopyInBinary` rejects those columns at prepare; use text COPY, raw COPY or an explicit SQL cast as appropriate |
+| Server-side COPY | `COPY ... TO <file>` / `TO PROGRAM` write on the server | The driver refuses them before sending and points to `COPY ... TO STDOUT`, which streams the payload to the client |
+| GSS/SSPI | No Kerberos/SSPI infrastructure | Unsupported authentication requests fail closed; F-806 stays deferred |
 
 ## Migrating from the vendor Go SDK
 
@@ -380,5 +416,5 @@ Examples do not add live evidence.
 - The vendor conveniences the ledger marks `defer` (`*ReturnStatus`, the routine conveniences and
   automatic routine OUT cursor creation) have no counterpart here, so code that uses them does not
   compile instead of misbehaving. Branches inside shipped features that still lack a named test are
-  listed as test gaps in the [development plan](go-driver-development.md#83-known-test-gaps-2026-12-09);
+  listed as test gaps in the [development plan](go-driver-development.md#83-known-test-gaps-2026-12-14);
   a test gap is not a deferral and does not change a documented contract.

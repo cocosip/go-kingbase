@@ -215,7 +215,14 @@ func TestTimestamptzWideSessionYear(t *testing.T) {
 
 	// The instant itself still decides the range: a real year-10000 instant and a
 	// BC form stay typed conversion errors.
-	for _, value := range []string{"10000-01-01 00:00:00+00", "10000-01-01 00:00:00-05:00", "0001-01-01 00:00:00+00 BC"} {
+	for _, value := range []string{
+		"10000-01-01 00:00:00+00",
+		"10000-01-01 00:00:00-05:00",
+		// A rendered year-9999 wall clock whose instant is in year 10000 is still
+		// out of range: the instant, not the rendering, decides.
+		"9999-12-31 20:00:00-05",
+		"0001-01-01 00:00:00+00 BC",
+	} {
 		if _, err := parseTimestamptz(value, nil); !errors.Is(err, ErrValueConversion) {
 			t.Errorf("parseTimestamptz(%q) error = %v, want ErrValueConversion", value, err)
 		}

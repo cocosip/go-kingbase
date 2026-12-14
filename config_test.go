@@ -203,6 +203,12 @@ func TestParseConfigPercentDecoding(t *testing.T) {
 	if cfg.CompatibilityMode != ModeMySQL {
 		t.Errorf("CompatibilityMode = %v, want mysql from decoded key", cfg.CompatibilityMode)
 	}
+	// A URI query treats "+" as a literal plus, not as a space: a password or
+	// application name may contain one.
+	plus := mustParse(t, "kingbase://u@h/db?application_name=a+b&sslmode=disable")
+	if plus.ApplicationName != "a+b" {
+		t.Errorf("ApplicationName = %q, want the literal a+b", plus.ApplicationName)
+	}
 
 	if _, err := ParseConfig("kingbase://u@h/db?sslmode=%zz"); err == nil {
 		t.Error("ParseConfig accepted a malformed percent escape")

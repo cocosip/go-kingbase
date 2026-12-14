@@ -1,7 +1,7 @@
 # KingbaseES Go Driver — Architecture Design
 
 > Status: corrected requirements and interface contract; the initial PG-wire scope is implemented, M0–M4 are complete and one operator four-instance profile is **accepted (scope-limited)**; its exact build and driver revision live in the acceptance artifacts, not in this contract
-> Date: 2026-11-24 (status line refreshed 2026-12-09)
+> Date: 2026-11-24 (status line refreshed 2026-12-14)
 > Companion documents: [Usage and Configuration](go-driver-usage.md) · [Capability Matrix](go-driver-capabilities.md) · [Development Plan and Progress](go-driver-development.md)
 > Premise: an independent implementation, with no vendor implementation copied. Source inspection has informed this specification, so it is not evidence of a formal clean-room process. Vendor source and generated OID lists are research evidence, not live-server acceptance.
 > Implementation: the scaffold, connection/query/catalog/mode layers and the M4 quality items are committed and pass the offline suite ([progress tracker](go-driver-development.md)); the profile acceptance with its scope limits is recorded in the [live acceptance record](go-driver-development.md#94-accepted-profile-operator-four-mode-run-2026-11-26), and live TLS acceptance is deferred by operator decision (O8).
@@ -355,7 +355,7 @@ No zero-deadline peek, automatic cross-protocol reconnect, port scan or downgrad
 
 SessionResetter runs before reuse, not at return; Validator can reject a poisoned connection before pooling (R2). Do not promise eager return-time reset. A pinned sql.Conn preserves deliberate session state until release; never reset after every statement on that lease.
 
-An idle returned session may remain dirty until checkout. Before the next user's command, a verified reset restores baseline transaction, role, search_path, runtime/lexical parameters, temporary objects, advisory locks and LISTEN state as applicable. V19 determines actual SQL/coverage; DISCARD ALL is not assumed universal. Disable state-creating features whose cleanup is unverified or retire their sessions. Reset obeys checkout context plus a cleanup ceiling of 5 seconds; failure/unknown state retires the session.
+An idle returned session may remain dirty until checkout. The driver marks a connection when it sends a statement that can change state beyond its transaction (`SET`/`RESET`, `LISTEN`/`UNLISTEN`, cursor/`PREPARE`/`DEALLOCATE`/`CLOSE`, `CREATE TEMP`, and the session-scoped advisory-lock functions); before the next user's command, a verified reset restores session authorization and settings, closes cursors, unlistens, releases session advisory locks, discards plans and drops temporary tables. `DISCARD ALL` is not used because it would deallocate the prepared statements the pool reuses, so the reset composes the individual statements; the set was verified on the live four-mode deployment (V19). State changed inside a server-side function the driver cannot observe is not detected. Reset obeys the checkout context plus a cleanup ceiling of 5 seconds; failure or an unknown state retires the session.
 
 Local prepared handles must be invalidated/reprepared if server reset destroys them. Rows.Close/cleanup drains to ReadyForQuery (PG) or the accepted MySQL terminal state within the cleanup budget; failed recovery marks invalid without making a possibly executed write retryable (§11). Catalog refresh is separate (§5.2).
 

@@ -29,6 +29,8 @@ func TestPlanPlaceholders(t *testing.T) {
 		{"concatenated placeholders", "SELECT ?||?", "SELECT $1||$2", 2},
 		{"concatenated like operand", "SELECT name FROM t WHERE name LIKE ?||'%'", "SELECT name FROM t WHERE name LIKE $1||'%'", 1},
 		{"concatenation in predicate", "SELECT ?||?||?", "SELECT $1||$2||$3", 3},
+		// '?&&' is the same kind of operator run: both '?' are operands.
+		{"concatenated boolean operands", "SELECT ?&&?", "SELECT $1&&$2", 2},
 		// The two-byte jsonb operators still pass through.
 		{"jsonb containment beside a placeholder", "SELECT data ?| array[?]", "SELECT data ?| array[$1]", 1},
 		// The text-search match operator is not two named placeholders.

@@ -35,6 +35,9 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 		}
 	}
 	if isCopyStatement(query) {
+		if isCopyToFileStatement(query) {
+			return nil, errCopyToFile
+		}
 		if !isCopyOutStatement(query) {
 			return nil, errCopyThroughExec
 		}
@@ -47,6 +50,7 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 		}
 		return rows, nil
 	}
+	c.markSessionStateStatement(query)
 	plan, err := c.rewriteParameters(query)
 	if err != nil {
 		return nil, err
@@ -75,11 +79,15 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	c.commandSent = false
 	if isCopyStatement(query) {
+		if isCopyToFileStatement(query) {
+			return nil, errCopyToFile
+		}
 		if isCopyOutStatement(query) {
 			return nil, errCopyOutThroughExec
 		}
 		return nil, errCopyThroughExec
 	}
+	c.markSessionStateStatement(query)
 	args, outputs := extractOutArguments(args)
 	if len(outputs) > 0 {
 		return c.execRoutineWithOutputs(ctx, query, args, outputs)

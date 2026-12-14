@@ -71,6 +71,9 @@ type conn struct {
 	// inNotice counts running notice handlers on the protocol reader; the
 	// counter is atomic because COPY completes on a separate goroutine.
 	inNotice atomic.Int32
+	// sessionDirty records that a command may have changed session state the
+	// next checkout must reset before the connection reaches another user.
+	sessionDirty atomic.Bool
 	// noticeDropped records a notification consumed by a command's response:
 	// only a Listener can deliver one, and only after it owns the wire.
 	noticeDropped atomic.Bool
@@ -410,7 +413,15 @@ func checkDateStyle(value string) error {
 // validateStartup rejects startup states the driver cannot honour instead of
 // silently corrupting data.
 func (c *conn) validateStartup() error {
-	if encoding, ok := c.parameter("client_encoding"); ok && !isUTF8(encoding) {
+	// Both settings are required for the text decoders: without the reports the
+	// driver cannot verify that the session speaks UTF8 and renders dates in the
+	// ISO layouts it parses, so an unverified session is refused instead of
+	// guessed.
+	encoding, ok := c.parameter("client_encoding")
+	if !ok {
+		return fmt.Errorf("kingbase: server did not report client_encoding; cannot verify the UTF8 session encoding")
+	}
+	if !isUTF8(encoding) {
 		return fmt.Errorf("kingbase: server client_encoding %s is not supported (only UTF8)", boundedValue(encoding))
 	}
 	if literalMode, ok := c.parameter(stringLiteralParameter); ok {
@@ -418,10 +429,12 @@ func (c *conn) validateStartup() error {
 			return err
 		}
 	}
-	if dateStyle, ok := c.parameter(dateStyleParameter); ok {
-		if err := checkDateStyle(dateStyle); err != nil {
-			return err
-		}
+	dateStyle, ok := c.parameter(dateStyleParameter)
+	if !ok {
+		return fmt.Errorf("kingbase: server did not report DateStyle; cannot verify the ISO date rendering")
+	}
+	if err := checkDateStyle(dateStyle); err != nil {
+		return err
 	}
 	if c.txStatus != wire.StatusIdle {
 		return fmt.Errorf("kingbase: connection started in transaction state %q", c.txStatus)

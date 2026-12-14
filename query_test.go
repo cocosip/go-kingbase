@@ -1180,6 +1180,94 @@ func TestRowsCloseTrailingError(t *testing.T) {
 	_ = physical.Close()
 }
 
+// TestExecReportsTrailingError proves a batch whose first statement completes
+// and whose later statement fails reports the server error instead of the
+// first completion tag.
+func TestExecReportsTrailingError(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		if err := peer.CommandComplete("SET"); err != nil {
+			peer.Errorf("CommandComplete: %v", err)
+			return
+		}
+		if err := peer.ErrorResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: testSeverity},
+			wire.ErrorField{Code: wire.ErrorCode, Value: "22012"},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: "division by zero"},
+		); err != nil {
+			peer.Errorf("ErrorResponse: %v", err)
+			return
+		}
+		if err := peer.ReadyForQuery(wire.StatusIdle); err != nil {
+			peer.Errorf("ReadyForQuery: %v", err)
+			return
+		}
+		if !expectSimpleQuery(peer) {
+			return
+		}
+		_ = peer.CommandComplete("UPDATE 1")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	_, err = physical.ExecContext(context.Background(), "SET x = 1; SELECT 1/0", nil)
+	var serverErr *Error
+	if !errors.As(err, &serverErr) || serverErr.Code != "22012" {
+		t.Fatalf("Exec error = %v, want SQLSTATE 22012 from the trailing statement", err)
+	}
+	if _, err := physical.ExecContext(context.Background(), "UPDATE t SET x = 1", nil); err != nil {
+		t.Fatalf("Exec after trailing error: %v", err)
+	}
+	_ = physical.Close()
+}
+
+// TestQueryToleratesByteWiseFragmentation proves the driver reassembles frames
+// when the server writes one byte at a time.
+func TestQueryToleratesByteWiseFragmentation(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		peer.SetWriteChunk(1)
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		if err := peer.SendResult(selectColumns(), [][][]byte{{[]byte("1"), []byte("alice")}}, "SELECT 1", wire.StatusIdle); err != nil {
+			peer.Errorf("SendResult: %v", err)
+			return
+		}
+		waitTerminate(peer)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect through a byte-wise peer: %v", err)
+	}
+	defer func() { _ = physical.Close() }()
+	rows, err := physical.QueryContext(context.Background(), "SELECT id, name FROM t", nil)
+	if err != nil {
+		t.Fatalf("QueryContext: %v", err)
+	}
+	values := make([]driver.Value, 2)
+	if err := rows.Next(values); err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+	if values[0] != int64(1) || values[1] != "alice" {
+		t.Errorf("row = %#v, want [1 alice]", values)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
 func TestExecDiscardsReturningRows(t *testing.T) {
 	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
 		if !startupOK(peer) {

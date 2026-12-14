@@ -560,10 +560,12 @@ func decodeTimestamptz(value string, layouts []string, location *time.Location) 
 	return time.Time{}, false
 }
 
-// timestamptzYearInRange accepts a value whose rendered wall clock or whose
-// instant stays inside the supported year range.
+// timestamptzYearInRange accepts a value whose instant stays inside the
+// supported year range. The rendered wall clock does not decide it: a session
+// zone east of UTC prints the last 9999 instants with a year-10000 wall clock,
+// and the reverse rendering must not smuggle a year-10000 instant in.
 func timestamptzYearInRange(moment time.Time) bool {
-	return validTemporalYear(moment) || validTemporalYear(moment.UTC())
+	return validTemporalYear(moment.UTC())
 }
 
 // wideTemporalYear splits an ISO date whose year has more than four digits.

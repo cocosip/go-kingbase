@@ -730,8 +730,10 @@ func TestCopyCovExecContextGuards(t *testing.T) {
 	if _, err := (&copyIn{conn: &conn{}, closed: true}).ExecContext(ctx, nil); !errors.Is(err, errCopyInClosed) {
 		t.Errorf("ExecContext on a closed statement = %v, want %v", err, errCopyInClosed)
 	}
-	if _, err := (&copyIn{conn: &conn{}, bad: true}).ExecContext(ctx, nil); !errors.Is(err, driver.ErrBadConn) {
-		t.Errorf("ExecContext on a retired connection = %v, want %v", err, driver.ErrBadConn)
+	_, brokenErr := (&copyIn{conn: &conn{}, bad: true}).ExecContext(ctx, nil)
+	var brokenUncertain *UncertainError
+	if !errors.As(brokenErr, &brokenUncertain) || !errors.Is(brokenErr, errCopyInBroken) {
+		t.Errorf("ExecContext on a failed COPY stream = %v, want an *UncertainError wrapping %v", brokenErr, errCopyInBroken)
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()

@@ -171,6 +171,11 @@ func TestIsValidRequiresIdleState(t *testing.T) {
 	if !physical.IsValid() {
 		t.Error("idle connection reported invalid")
 	}
+	physical.setActiveRows(validPingOwner{})
+	if physical.IsValid() {
+		t.Error("connection with an open result set reported valid for reuse")
+	}
+	physical.clearActiveRows(validPingOwner{})
 	physical.txStatus = wire.StatusInTransaction
 	if physical.IsValid() {
 		t.Error("connection inside a transaction reported valid for reuse")
@@ -179,4 +184,14 @@ func TestIsValidRequiresIdleState(t *testing.T) {
 	if physical.IsValid() {
 		t.Error("failed-transaction connection reported valid")
 	}
+	physical.txStatus = wire.StatusIdle
+	physical.netConn = nil
+	if physical.IsValid() {
+		t.Error("retired connection reported valid")
+	}
 }
+
+// validPingOwner is a result stream whose identity is its type.
+type validPingOwner struct{}
+
+func (validPingOwner) Close() error { return nil }

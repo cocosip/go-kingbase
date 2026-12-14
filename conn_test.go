@@ -284,6 +284,39 @@ func TestConnectAcceptsISODateStyle(t *testing.T) {
 	_ = physical.Close()
 }
 
+// TestConnectRequiresEncodingReport proves a session that never reports
+// client_encoding is refused: the text decoders cannot run under an unverified
+// encoding.
+func TestConnectRequiresEncodingReport(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if _, err := peer.ReadStartup(); err != nil {
+			return
+		}
+		_ = peer.StartupOKExact([][2]string{{dateStyleParameter, "ISO"}})
+	})
+
+	_, err := connectPeer(t, srv, "")
+	if err == nil || !strings.Contains(err.Error(), "did not report client_encoding") {
+		t.Fatalf("error = %v, want the missing client_encoding error", err)
+	}
+}
+
+// TestConnectRequiresDateStyleReport proves a session that never reports
+// DateStyle is refused instead of decoding dates under an assumed style.
+func TestConnectRequiresDateStyleReport(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if _, err := peer.ReadStartup(); err != nil {
+			return
+		}
+		_ = peer.StartupOKExact([][2]string{{startupEncoding, encodingUTF8}})
+	})
+
+	_, err := connectPeer(t, srv, "")
+	if err == nil || !strings.Contains(err.Error(), "did not report DateStyle") {
+		t.Fatalf("error = %v, want the missing DateStyle error", err)
+	}
+}
+
 // TestConnectRequiresAuthentication proves a startup exchange that never sends
 // AuthenticationOk is refused instead of publishing an unauthenticated session.
 func TestConnectRequiresAuthentication(t *testing.T) {
@@ -447,6 +480,8 @@ func TestConnectRejectsNonIdleStartup(t *testing.T) {
 			return
 		}
 		_ = peer.WriteMessage(wire.MsgAuthentication, wire.EncodeAuthenticationOk())
+		_ = peer.WriteMessage(wire.MsgParameterStatus, wire.EncodeParameterStatus(startupEncoding, encodingUTF8))
+		_ = peer.WriteMessage(wire.MsgParameterStatus, wire.EncodeParameterStatus(dateStyleParameter, "ISO"))
 		_ = peer.ReadyForQuery(wire.StatusInTransaction)
 	})
 

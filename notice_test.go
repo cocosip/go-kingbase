@@ -84,6 +84,110 @@ func TestNoticeHandlerNilDiscardsNotices(t *testing.T) {
 	}
 }
 
+// TestNoticeHandlerReceivesNoticeDuringResultRead proves a notice arriving
+// between rows reaches the handler while the caller reads the result.
+func TestNoticeHandlerReceivesNoticeDuringResultRead(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		if err := peer.RowDescription([]wire.ColumnDescription{
+			{Name: "n", TypeOID: 23, TypeLen: 4, TypeMod: -1, Format: 0},
+		}); err != nil {
+			peer.Errorf("RowDescription: %v", err)
+			return
+		}
+		if err := peer.DataRow([][]byte{[]byte("1")}); err != nil {
+			peer.Errorf("DataRow: %v", err)
+			return
+		}
+		if err := peer.NoticeResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: testNoticeSeverity},
+			wire.ErrorField{Code: wire.ErrorCode, Value: testNoticeCode},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: testNoticeMessage},
+		); err != nil {
+			peer.Errorf("NoticeResponse: %v", err)
+			return
+		}
+		if err := peer.CommandComplete("SELECT 1"); err != nil {
+			peer.Errorf("CommandComplete: %v", err)
+			return
+		}
+		if err := peer.ReadyForQuery(wire.StatusIdle); err != nil {
+			peer.Errorf("ReadyForQuery: %v", err)
+			return
+		}
+		waitTerminate(peer)
+	})
+	cfg := peerConfig(t, srv, "")
+	var notices []Notice
+	cfg.NoticeHandler = func(notice Notice) {
+		notices = append(notices, notice)
+	}
+	connected, err := (&Connector{cfg: cfg}).Connect(context.Background())
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	physical := connected.(*conn)
+	defer func() { _ = physical.Close() }()
+	rows, err := physical.QueryContext(context.Background(), "SELECT 1", nil)
+	if err != nil {
+		t.Fatalf("QueryContext: %v", err)
+	}
+	values := make([]driver.Value, 1)
+	if err := rows.Next(values); err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if len(notices) != 1 || notices[0].Message != testNoticeMessage {
+		t.Fatalf("notices = %+v, want one notice during the result read", notices)
+	}
+}
+
+// TestNoticeHandlerPanicReachesCommandCaller proves a panicking handler retires
+// the connection and still surfaces to the caller of the command.
+func TestNoticeHandlerPanicReachesCommandCaller(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.NoticeResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: testNoticeSeverity},
+			wire.ErrorField{Code: wire.ErrorCode, Value: testNoticeCode},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: testNoticeMessage},
+		)
+		_ = peer.CommandComplete("SELECT 0")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+	})
+	cfg := peerConfig(t, srv, "")
+	cfg.NoticeHandler = func(Notice) { panic("handler boom") }
+	connected, err := (&Connector{cfg: cfg}).Connect(context.Background())
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	physical := connected.(*conn)
+	defer func() { _ = physical.Close() }()
+	recovered := func() (recovered any) {
+		defer func() { recovered = recover() }()
+		_, _ = physical.ExecContext(context.Background(), "SELECT 0", nil)
+		return nil
+	}()
+	if recovered == nil {
+		t.Fatal("a panicking notice handler did not reach the command caller")
+	}
+	if physical.netConn != nil {
+		t.Error("a panicking notice handler left the connection reusable")
+	}
+}
+
 func TestNoticeHandlerDuringHandshake(t *testing.T) {
 	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
 		if _, err := peer.ReadStartup(); err != nil {

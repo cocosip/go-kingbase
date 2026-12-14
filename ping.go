@@ -23,8 +23,12 @@ func (c *conn) Ping(ctx context.Context) error {
 }
 
 // IsValid reports whether the connection can be reused without a round trip.
-// A connection with an open transaction, a retired socket or an unknown
-// transaction state is not reusable.
+// A connection with an open transaction, a retired socket, an unknown
+// transaction state or a result/COPY stream still owning the wire is not
+// reusable.
 func (c *conn) IsValid() bool {
-	return c.netConn != nil && c.txStatus == wire.StatusIdle
+	if c.netConn == nil || c.txStatus != wire.StatusIdle {
+		return false
+	}
+	return c.currentRows() == nil && c.currentCopy() == nil
 }

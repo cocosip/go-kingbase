@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -125,6 +126,214 @@ func TestResetSessionKeepsPreparedStatements(t *testing.T) {
 		t.Fatalf("statement.Close: %v", err)
 	}
 	_ = physical.Close()
+}
+
+// TestResetSessionRestoresDirtySessionState proves a statement that changed
+// session state triggers the checkout baseline reset, and that the reset keeps
+// the connection idle and reusable.
+func TestResetSessionRestoresDirtySessionState(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		payload, ok := expectMessage(peer, wire.MsgQuery)
+		if !ok {
+			return
+		}
+		if sql, err := wire.DecodeQuery(payload); err != nil || sql != "SET search_path TO app" {
+			peer.Errorf("set query = %q, err %v", sql, err)
+			return
+		}
+		_ = peer.CommandComplete("SET")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+
+		payload, ok = expectMessage(peer, wire.MsgQuery)
+		if !ok {
+			return
+		}
+		if sql, err := wire.DecodeQuery(payload); err != nil || !strings.Contains(sql, "RESET ALL") {
+			peer.Errorf("reset query = %q, err %v, want the session baseline reset", sql, err)
+			return
+		}
+		for _, tag := range []string{"SET", "SET", "SET", "SET"} {
+			_ = peer.CommandComplete(tag)
+		}
+		_ = peer.RowDescription([]wire.ColumnDescription{
+			{Name: "pg_advisory_unlock_all", TypeOID: 16, TypeLen: 1, TypeMod: -1, Format: 0},
+		})
+		_ = peer.DataRow([][]byte{[]byte("t")})
+		_ = peer.CommandComplete("SELECT 1")
+		_ = peer.CommandComplete("SET")
+		_ = peer.CommandComplete("SET")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = physical.Close() }()
+	if _, err := physical.ExecContext(context.Background(), "SET search_path TO app", nil); err != nil {
+		t.Fatalf("SET: %v", err)
+	}
+	if !physical.sessionDirty.Load() {
+		t.Fatal("a SET statement did not mark the session dirty")
+	}
+	if err := physical.ResetSession(context.Background()); err != nil {
+		t.Fatalf("ResetSession: %v", err)
+	}
+	if physical.sessionDirty.Load() {
+		t.Error("a successful reset left the session dirty")
+	}
+	if physical.netConn == nil || physical.txStatus != wire.StatusIdle {
+		t.Error("a successful reset left the connection unusable")
+	}
+}
+
+// TestSessionStateChangingSQL pins which statements mark a connection for the
+// checkout reset.
+func TestSessionStateChangingSQL(t *testing.T) {
+	for _, tc := range []struct {
+		query string
+		want  bool
+	}{
+		{"SET search_path TO app", true},
+		{"reset all", true},
+		{"DISCARD TEMP", true},
+		{"LISTEN orders_changed", true},
+		{"UNLISTEN *", true},
+		{"DECLARE c CURSOR FOR SELECT 1", true},
+		{"CLOSE c", true},
+		{"PREPARE p AS SELECT 1", true},
+		{"DEALLOCATE p", true},
+		{"CREATE TEMP TABLE t (id int)", true},
+		{"CREATE TEMPORARY TABLE t (id int)", true},
+		{"SELECT set_config('search_path', 'app', false)", true},
+		{"SELECT pg_advisory_lock(42)", true},
+		{"SELECT pg_advisory_lock_shared(42)", true},
+		{"SELECT 1", false},
+		{"INSERT INTO t VALUES (1)", false},
+		{"UPDATE t SET x = 1", false},
+		{"SELECT close FROM t", false},
+		{"SELECT 'SET search_path TO app'", false},
+		{"BEGIN; SET search_path TO app", true},
+		{"SELECT 1; CREATE TEMP TABLE t (id int)", true},
+		{"COPY t FROM STDIN", false},
+		{"", false},
+	} {
+		if got := sessionStateChangingSQL(tc.query); got != tc.want {
+			t.Errorf("sessionStateChangingSQL(%q) = %t, want %t", tc.query, got, tc.want)
+		}
+	}
+}
+
+// TestResetSessionRetiresOnResetFailure proves a reset that the server rejects
+// retires the session instead of pooling an unrestored connection.
+func TestResetSessionRetiresOnResetFailure(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.CommandComplete("SET")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.ErrorResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: "ERROR"},
+			wire.ErrorField{Code: wire.ErrorCode, Value: "42501"},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: "permission denied"},
+		)
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if _, err := physical.ExecContext(context.Background(), "SET search_path TO app", nil); err != nil {
+		t.Fatalf("SET: %v", err)
+	}
+	if err := physical.ResetSession(context.Background()); !errors.Is(err, driver.ErrBadConn) {
+		t.Fatalf("ResetSession = %v, want ErrBadConn", err)
+	}
+	if physical.netConn != nil {
+		t.Error("a failed reset left the connection reusable")
+	}
+}
+
+// TestResetSessionRetiresOnDrainFailure proves a reset whose response ends
+// prematurely retires the session instead of returning it to the pool.
+func TestResetSessionRetiresOnDrainFailure(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.CommandComplete("SET")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.RowDescription([]wire.ColumnDescription{
+			{Name: "pg_advisory_unlock_all", TypeOID: 16, TypeLen: 1, TypeMod: -1, Format: 0},
+		})
+		// A truncated DataRow payload fails the row decode instead of ending the
+		// result cleanly.
+		_ = peer.WriteMessage(wire.MsgDataRow, []byte{0xff, 0x00})
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if _, err := physical.ExecContext(context.Background(), "SET search_path TO app", nil); err != nil {
+		t.Fatalf("SET: %v", err)
+	}
+	if err := physical.ResetSession(context.Background()); !errors.Is(err, driver.ErrBadConn) {
+		t.Fatalf("ResetSession = %v, want ErrBadConn", err)
+	}
+	if physical.netConn != nil {
+		t.Error("a prematurely ended reset left the connection reusable")
+	}
+}
+
+// TestResetSessionRetiresWhenStillInTransaction proves a reset that leaves the
+// session in a transaction retires it.
+func TestResetSessionRetiresWhenStillInTransaction(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.CommandComplete("SET")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		_ = peer.CommandComplete("SET")
+		_ = peer.ReadyForQuery(wire.StatusInTransaction)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if _, err := physical.ExecContext(context.Background(), "SET search_path TO app", nil); err != nil {
+		t.Fatalf("SET: %v", err)
+	}
+	if err := physical.ResetSession(context.Background()); !errors.Is(err, driver.ErrBadConn) {
+		t.Fatalf("ResetSession = %v, want ErrBadConn", err)
+	}
+	if physical.netConn != nil {
+		t.Error("a reset that stayed in a transaction left the connection reusable")
+	}
 }
 
 func TestResetSessionRetiresRetiredConnection(t *testing.T) {

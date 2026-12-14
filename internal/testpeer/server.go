@@ -281,12 +281,6 @@ func (c *Conn) SetWriteChunk(n int) {
 	c.chunk = n
 }
 
-// SetReadLimit bounds a single frontend message payload. Call it before the
-// handler starts reading messages.
-func (c *Conn) SetReadLimit(maxMessageSize int32) {
-	c.reader = wire.NewReader(c.conn, maxMessageSize)
-}
-
 // NetConn returns the raw connection, for example to upgrade it to TLS.
 func (c *Conn) NetConn() net.Conn {
 	return c.conn
@@ -437,9 +431,23 @@ func (c *Conn) readPassword() (string, error) {
 	return wire.DecodePasswordMessage(payload)
 }
 
-// StartupOK sends AuthenticationOk, the supplied parameter statuses, backend
-// key data and ReadyForQuery idle.
+// startupParameterDefaults are the session reports a PostgreSQL-compatible
+// server always sends. StartupOK adds them when a script does not override the
+// name, so a scripted session looks like a real one unless it opts out.
+var startupParameterDefaults = [][2]string{
+	{"client_encoding", "UTF8"},
+	{"DateStyle", "ISO"},
+}
+
+// StartupOK sends AuthenticationOk, the supplied parameter statuses (plus the
+// default session reports), backend key data and ReadyForQuery idle.
 func (c *Conn) StartupOK(params [][2]string) error {
+	return c.StartupOKExact(withStartupDefaults(params))
+}
+
+// StartupOKExact sends exactly the supplied parameter statuses. A script uses it
+// to omit a report the driver requires and prove the fail-closed path.
+func (c *Conn) StartupOKExact(params [][2]string) error {
 	if err := c.WriteMessage(wire.MsgAuthentication, wire.EncodeAuthenticationOk()); err != nil {
 		return err
 	}
@@ -452,6 +460,25 @@ func (c *Conn) StartupOK(params [][2]string) error {
 		return err
 	}
 	return c.ReadyForQuery(wire.StatusIdle)
+}
+
+// withStartupDefaults appends the default session reports a script did not set.
+func withStartupDefaults(params [][2]string) [][2]string {
+	merged := make([][2]string, len(params), len(params)+len(startupParameterDefaults))
+	copy(merged, params)
+	for _, param := range startupParameterDefaults {
+		present := false
+		for _, supplied := range params {
+			if supplied[0] == param[0] {
+				present = true
+				break
+			}
+		}
+		if !present {
+			merged = append(merged, param)
+		}
+	}
+	return merged
 }
 
 // ReadyForQuery sends ReadyForQuery with the transaction status.

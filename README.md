@@ -81,9 +81,16 @@ start with `0xc0000139`, while a UCRT build such as llvm-mingw works.
 CI (`.github/workflows/ci.yml`) runs build, vet and the unit suite on the hosted
 Linux (amd64/arm64), Windows (amd64/arm64) and macOS-arm64 images with Go 1.26.x;
 the Linux job additionally runs `-race`, compiles the live suite and enforces the
-70% coverage floor on the uploaded profile. `darwin/amd64` is cross-compiled and
+90% coverage floor on the uploaded profile. `darwin/amd64` is cross-compiled and
 vetted locally because the hosted macOS image is arm64. Tag pushes publish a
 GitHub release (`release.yml`); CodeQL and Dependabot run on their own schedules.
+
+The reference deployment (V9R1C010, one installation with four instances) offers
+no TLS listener and enables only `scram-sha-256`, and the SQL Server-compatible
+mode implements a T-SQL subset. Those are server-side facts, not driver
+limitations: the [usage reference](docs/go-driver-usage.md#server-side-limitations)
+records them so a caller does not plan around a capability the server does not
+provide.
 
 ## Dependency policy
 

@@ -214,10 +214,19 @@ func sysCopyKind(mode CompatibilityMode, typname string, typlen int64) (copyKind
 		return copyBytea, true
 	case "nchar", "nvarchar":
 		return copyText, true
+	case "rowversion":
+		// SQL Server rowversion is opaque version bytes, not an instant; it has
+		// no typed encoder.
+		return 0, false
 	case "timestamp":
 		if typlen == 8 {
 			// The mode-specific timestamp keeps wall-clock text but stores an
 			// instant, so the caller's fields are read in the session zone.
+			// The SQL Server-compatible listener stores that identity as
+			// rowversion, so a sys.timestamp there is not this layout.
+			if mode == ModeSQLServer {
+				return 0, false
+			}
 			return copyZonedTimestamp, true
 		}
 	case "datetime":

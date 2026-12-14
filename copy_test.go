@@ -1096,6 +1096,8 @@ func TestCopyInBinaryKinds(t *testing.T) {
 		{ModeMySQL, schemaSys, "tinyint", 2}, // the shape must match the known length
 		{ModeMySQL, schemaSys, testTypeUint4, 2},
 		{ModeSQLServer, schemaSys, "bit", 2},
+		{ModeSQLServer, schemaSys, "rowversion", 8},
+		{ModeSQLServer, schemaSys, "timestamp", 8},
 		{ModePG, schemaPGCatalog, "numeric", -1},
 		{ModePG, schemaPGCatalog, "interval", 16},
 		{ModePG, schemaPGCatalog, "money", 8},
@@ -1873,6 +1875,93 @@ func TestCopyStatementThroughQueryExecRequiresHelper(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 	_ = physical.Close()
+}
+
+// TestCopyToFileFailsClosed proves a server-side COPY ... TO a file or program
+// is refused before sending, on every entry point, with a message that names
+// the supported form instead of the COPY IN guidance.
+func TestCopyToFileFailsClosed(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		if err := peer.RowDescription([]wire.ColumnDescription{
+			{Name: "?column?", TypeOID: 23, TypeLen: 4, TypeMod: -1, Format: 0},
+		}); err != nil {
+			peer.Errorf("RowDescription: %v", err)
+			return
+		}
+		if err := peer.DataRow([][]byte{[]byte("1")}); err != nil {
+			peer.Errorf("DataRow: %v", err)
+			return
+		}
+		if err := peer.CommandComplete("SELECT 1"); err != nil {
+			peer.Errorf("CommandComplete: %v", err)
+			return
+		}
+		if err := peer.ReadyForQuery(wire.StatusIdle); err != nil {
+			peer.Errorf("ReadyForQuery: %v", err)
+			return
+		}
+		waitTerminate(peer)
+	})
+
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = physical.Close() }()
+	for _, query := range []string{
+		"COPY t TO '/tmp/out.csv'",
+		"COPY (SELECT 1) TO PROGRAM 'cat > /tmp/out'",
+	} {
+		if _, err := physical.ExecContext(context.Background(), query, nil); !errors.Is(err, errCopyToFile) {
+			t.Fatalf("ExecContext(%q) error = %v, want %v", query, err, errCopyToFile)
+		}
+		if _, err := physical.QueryContext(context.Background(), query, nil); !errors.Is(err, errCopyToFile) {
+			t.Fatalf("QueryContext(%q) error = %v, want %v", query, err, errCopyToFile)
+		}
+		if _, err := physical.PrepareContext(context.Background(), query); !errors.Is(err, errCopyToFile) {
+			t.Fatalf("PrepareContext(%q) error = %v, want %v", query, err, errCopyToFile)
+		}
+	}
+	// The session is untouched by the pre-send refusals.
+	rows, err := physical.QueryContext(context.Background(), "SELECT 1", nil)
+	if err != nil {
+		t.Fatalf("QueryContext after COPY TO file rejection: %v", err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("Close after COPY TO file rejection: %v", err)
+	}
+}
+
+// TestCopyDirectionDetection pins the lexical direction check that keeps a
+// server-side COPY TO a file or program separate from a client-readable stream.
+func TestCopyDirectionDetection(t *testing.T) {
+	for _, tc := range []struct {
+		query    string
+		toFile   bool
+		toStdout bool
+	}{
+		{"COPY t TO STDOUT", false, true},
+		{"COPY (SELECT 1) TO STDOUT WITH CSV", false, true},
+		{"COPY t TO '/tmp/out.csv'", true, false},
+		{"COPY (SELECT 1) TO PROGRAM 'cat'", true, false},
+		{"COPY t TO '/tmp/out.csv' WITH CSV HEADER", true, false},
+		{"COPY t FROM STDIN", false, false},
+		{"SELECT 1", false, false},
+		{"COPY t", false, false},
+	} {
+		if got := isCopyToFileStatement(tc.query); got != tc.toFile {
+			t.Errorf("isCopyToFileStatement(%q) = %t, want %t", tc.query, got, tc.toFile)
+		}
+		if got := isCopyOutStatement(tc.query); got != tc.toStdout {
+			t.Errorf("isCopyOutStatement(%q) = %t, want %t", tc.query, got, tc.toStdout)
+		}
+	}
 }
 
 func TestCopyInRejectsBinaryFormat(t *testing.T) {
