@@ -489,31 +489,56 @@ func encodeCopyInteger(kind copyKind, value any) ([]byte, error) {
 }
 
 func encodeCopySmallInteger(kind copyKind, value any) ([]byte, error) {
-	number, ok := value.(int64)
-	if !ok {
-		return nil, fmt.Errorf("expects an int64, got %T", value)
-	}
 	switch kind {
 	case copyInt1:
+		number, ok := value.(int64)
+		if !ok {
+			return nil, fmt.Errorf("expects an int64, got %T", value)
+		}
 		if number < math.MinInt8 || number > math.MaxInt8 {
 			return nil, fmt.Errorf("value %d is out of range", number)
 		}
 		return []byte{byte(int8(number))}, nil
 	case copyUint1:
-		if number < 0 || number > math.MaxUint8 {
+		number, err := copyUnsignedInteger(value)
+		if err != nil {
+			return nil, err
+		}
+		if number > math.MaxUint8 {
 			return nil, fmt.Errorf("value %d is out of range", number)
 		}
 		return []byte{byte(number)}, nil
 	case copyUint4:
-		if number < 0 || number > math.MaxUint32 {
+		number, err := copyUnsignedInteger(value)
+		if err != nil {
+			return nil, err
+		}
+		if number > math.MaxUint32 {
 			return nil, fmt.Errorf("value %d is out of range", number)
 		}
 		return binary.BigEndian.AppendUint32(nil, uint32(number)), nil
 	default:
-		if number < 0 {
-			return nil, fmt.Errorf("value %d is out of range", number)
+		number, err := copyUnsignedInteger(value)
+		if err != nil {
+			return nil, err
 		}
-		return binary.BigEndian.AppendUint64(nil, uint64(number)), nil
+		return binary.BigEndian.AppendUint64(nil, number), nil
+	}
+}
+
+// copyUnsignedInteger accepts the signed and unsigned forms database/sql can
+// preserve for an unsigned target, rejecting a negative signed value.
+func copyUnsignedInteger(value any) (uint64, error) {
+	switch number := value.(type) {
+	case int64:
+		if number < 0 {
+			return 0, fmt.Errorf("value %d is out of range", number)
+		}
+		return uint64(number), nil
+	case uint64:
+		return number, nil
+	default:
+		return 0, fmt.Errorf("expects an int64 or uint64, got %T", value)
 	}
 }
 
@@ -561,21 +586,36 @@ func encodeCopyTemporal(kind copyKind, value any, location *time.Location) ([]by
 	}
 	switch kind {
 	case copyDateDays:
-		return binary.BigEndian.AppendUint32(nil, uint32(int32(copyEpochDays(moment)))), nil
+		days, err := copyEpochDays(moment)
+		if err != nil {
+			return nil, err
+		}
+		return binary.BigEndian.AppendUint32(nil, uint32(int32(days))), nil
 	case copyTimestamptz:
-		return binary.BigEndian.AppendUint64(nil, uint64(copyMicros(moment.UTC()))), nil
+		micros, err := copyMicros(moment.UTC())
+		if err != nil {
+			return nil, err
+		}
+		return binary.BigEndian.AppendUint64(nil, uint64(micros)), nil
 	case copyTimestamp:
 		wall := time.Date(moment.Year(), moment.Month(), moment.Day(),
 			moment.Hour(), moment.Minute(), moment.Second(), moment.Nanosecond(), time.UTC)
-		return binary.BigEndian.AppendUint64(nil, uint64(copyMicros(wall))), nil
+		micros, err := copyMicros(wall)
+		if err != nil {
+			return nil, err
+		}
+		return binary.BigEndian.AppendUint64(nil, uint64(micros)), nil
 	case copyZonedTimestamp:
-		zone := time.UTC
-		if location != nil {
-			zone = location
+		if location == nil {
+			return nil, errors.New("requires a verified session time zone")
 		}
 		wall := time.Date(moment.Year(), moment.Month(), moment.Day(),
-			moment.Hour(), moment.Minute(), moment.Second(), moment.Nanosecond(), zone)
-		return binary.BigEndian.AppendUint64(nil, uint64(copyMicros(wall.UTC()))), nil
+			moment.Hour(), moment.Minute(), moment.Second(), moment.Nanosecond(), location)
+		micros, err := copyMicros(wall.UTC())
+		if err != nil {
+			return nil, err
+		}
+		return binary.BigEndian.AppendUint64(nil, uint64(micros)), nil
 	case copyTimeTicks:
 		// SQL Server counts 100 ns ticks, so read the duration in nanoseconds
 		// instead of the microsecond rounding the other temporal kinds use.
@@ -593,15 +633,29 @@ func encodeCopyTemporal(kind copyKind, value any, location *time.Location) ([]by
 	}
 }
 
-// copyEpochDays counts whole days from the binary epoch.
-func copyEpochDays(moment time.Time) int64 {
+// copyEpochDays counts whole days from the binary epoch without Time.Sub,
+// which saturates at about 292 years and would silently clamp dates outside it.
+func copyEpochDays(moment time.Time) (int64, error) {
+	if !validTemporalYear(moment) {
+		return 0, fmt.Errorf("date %s is outside the supported year range", moment.Format("2006-01-02"))
+	}
 	day := time.Date(moment.Year(), moment.Month(), moment.Day(), 0, 0, 0, 0, time.UTC)
-	return int64(day.Sub(copyBinaryEpoch) / (24 * time.Hour))
+	days := (day.Unix() - copyBinaryEpoch.Unix()) / 86400
+	if days < math.MinInt32 || days > math.MaxInt32 {
+		return 0, fmt.Errorf("date %s is outside the binary date range", moment.Format("2006-01-02"))
+	}
+	return days, nil
 }
 
-// copyMicros counts microseconds from the binary epoch.
-func copyMicros(instant time.Time) int64 {
-	return int64(instant.Sub(copyBinaryEpoch) / time.Microsecond)
+// copyMicros counts microseconds from the binary epoch without Time.Sub
+// saturation, and rejects a year the driver's standard time policy does not
+// represent.
+func copyMicros(instant time.Time) (int64, error) {
+	if !validTemporalYear(instant) {
+		return 0, fmt.Errorf("timestamp %s is outside the supported year range", instant.Format("2006-01-02 15:04:05Z07:00"))
+	}
+	seconds := instant.Unix() - copyBinaryEpoch.Unix()
+	return seconds*1_000_000 + int64(instant.Nanosecond())/1000, nil
 }
 
 // copyFloatValue accepts either float shape, because database/sql passes float32

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -100,5 +101,93 @@ func TestBinaryIntervalThroughRows(t *testing.T) {
 	}
 	if got != "1 year 2 mons 3 days 04:05:06" {
 		t.Errorf("interval value = %q, want 1 year 2 mons 3 days 04:05:06", got)
+	}
+}
+
+// TestIntervalStyleControlsPreparedFormat proves the prepared path requests
+// interval text when the server does not report the postgres style, so the
+// canonical binary spelling cannot disagree with a direct result.
+func TestIntervalStyleControlsPreparedFormat(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		style      string
+		exact      bool
+		wantBinary bool
+	}{
+		{name: "postgres", style: "postgres", wantBinary: true},
+		{name: "sql standard", style: "sql_standard"},
+		{name: "missing report", exact: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+				if _, err := peer.ReadStartup(); err != nil {
+					peer.Errorf("ReadStartup: %v", err)
+					return
+				}
+				var err error
+				if tc.exact {
+					err = peer.StartupOKExact([][2]string{
+						{"client_encoding", "UTF8"},
+						{"DateStyle", "ISO"},
+						{"standard_conforming_strings", "on"},
+					})
+				} else {
+					err = peer.StartupOK([][2]string{{intervalStyleParameter, tc.style}})
+				}
+				if err != nil {
+					peer.Errorf("StartupOK: %v", err)
+					return
+				}
+				waitTerminate(peer)
+			})
+			physical, err := connectPeer(t, srv, "")
+			if err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			verified := physical.binaryResultVerified(1186)
+			if verified != tc.wantBinary {
+				t.Errorf("binaryResultVerified(interval) = %t, want %t", verified, tc.wantBinary)
+			}
+			formats := physical.resultFormats([]wire.ColumnDescription{{
+				Name: "i", TypeOID: 1186, TypeLen: 16, TypeMod: -1, Format: 0,
+			}})
+			gotBinary := len(formats) == 1 && formats[0] == 1
+			if gotBinary != tc.wantBinary {
+				t.Errorf("resultFormats = %v, want binary=%t", formats, tc.wantBinary)
+			}
+		})
+	}
+}
+
+// TestIntervalStyleChangeRetiresConnection proves a mid-session change away
+// from the canonical postgres interval spelling retires the connection so
+// cached prepared result formats cannot mix binary and text spellings.
+func TestIntervalStyleChangeRetiresConnection(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		if err := peer.WriteMessage(wire.MsgParameterStatus,
+			wire.EncodeParameterStatus(intervalStyleParameter, "sql_standard")); err != nil {
+			peer.Errorf("ParameterStatus: %v", err)
+			return
+		}
+		_ = peer.CommandComplete("SET")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if _, err := physical.ExecContext(context.Background(), "SET intervalstyle = 'sql_standard'", nil); err == nil ||
+		!strings.Contains(err.Error(), "IntervalStyle") {
+		t.Fatalf("Exec error = %v, want an unsupported IntervalStyle diagnostic", err)
+	}
+	if physical.netConn != nil {
+		t.Error("connection was not retired after an IntervalStyle change")
 	}
 }

@@ -175,9 +175,21 @@ func textValue(mode CompatibilityMode, schema, name string, data []byte, locatio
 			return value, true, nil
 		}
 		return nil, true, textConversionError(name, data)
-	case pgTypeInt2, pgTypeInt4, pgTypeInt8, pgTypeOid, pgTypeXid, pgTypeCid:
-		if value, err := strconv.ParseInt(string(data), 10, 64); err == nil {
+	case pgTypeInt2, pgTypeInt4, pgTypeInt8:
+		bits := 64
+		switch name {
+		case pgTypeInt2:
+			bits = 16
+		case pgTypeInt4:
+			bits = 32
+		}
+		if value, err := strconv.ParseInt(string(data), 10, bits); err == nil {
 			return value, true, nil
+		}
+		return nil, true, textConversionError(name, data)
+	case pgTypeOid, pgTypeXid, pgTypeCid:
+		if value, err := strconv.ParseUint(string(data), 10, 32); err == nil {
+			return int64(value), true, nil
 		}
 		return nil, true, textConversionError(name, data)
 	case pgTypeTinyint:

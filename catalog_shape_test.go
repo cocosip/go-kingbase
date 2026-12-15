@@ -177,6 +177,8 @@ func TestCatalogBrokenDomainLinksStayOpaque(t *testing.T) {
 		userCatalogRow(70030, "app", "cycle_a", 'd', 4, 70031),
 		userCatalogRow(70031, "app", "cycle_b", 'd', 4, 70030),
 		userCatalogRow(70032, "app", "missing_base", 'd', 4, 999999),
+		userCatalogRow(70036, "app", "zero_base", 'd', 4, 0),
+		userCatalogRow(70037, "app", "self_cycle", 'd', 4, 70037),
 		userCatalogRow(70033, "app", "int", 'b', 4, 0),
 		userCatalogRow(70034, "app", "year", 'b', 2, 0),
 		userCatalogRow(70035, "app", "bit", 'b', 1, 0),
@@ -184,11 +186,13 @@ func TestCatalogBrokenDomainLinksStayOpaque(t *testing.T) {
 	columns := []wire.ColumnDescription{
 		{Name: "cycle", TypeOID: 70030, TypeLen: 4, TypeMod: -1, Format: 0},
 		{Name: "missing", TypeOID: 70032, TypeLen: 4, TypeMod: -1, Format: 0},
+		{Name: "zero_base", TypeOID: 70036, TypeLen: 4, TypeMod: -1, Format: 0},
+		{Name: "self_cycle", TypeOID: 70037, TypeLen: 4, TypeMod: -1, Format: 0},
 		{Name: "int", TypeOID: 70033, TypeLen: 4, TypeMod: -1, Format: 0},
 		{Name: "year", TypeOID: 70034, TypeLen: 2, TypeMod: -1, Format: 0},
 		{Name: pgTypeBit, TypeOID: 70035, TypeLen: 1, TypeMod: -1, Format: 0},
 	}
-	row := [][]byte{[]byte("5"), []byte("5"), []byte("5"), []byte("5"), []byte("5")}
+	row := [][]byte{[]byte("5"), []byte("5"), []byte("5"), []byte("5"), []byte("5"), []byte("5"), []byte("5")}
 	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
 		serveUserTypeCatalog(peer, extra, columns, row)
 	})
@@ -206,7 +210,7 @@ func TestCatalogBrokenDomainLinksStayOpaque(t *testing.T) {
 			t.Errorf("column %d = %T(%v), want an opaque string", i, value, value)
 		}
 	}
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 4; i++ {
 		if name := typed.ColumnTypeDatabaseTypeName(i); name != "" {
 			t.Errorf("column %d DatabaseTypeName = %q, want empty for an unresolvable link", i, name)
 		}
@@ -214,8 +218,8 @@ func TestCatalogBrokenDomainLinksStayOpaque(t *testing.T) {
 	// user-defined int/year/bit keep their honest names but never select a
 	// builtin codec or change the server-reported mode.
 	for i, want := range []string{"int", "year", "bit"} {
-		if name := typed.ColumnTypeDatabaseTypeName(i + 2); !strings.EqualFold(name, want) {
-			t.Errorf("column %d DatabaseTypeName = %q, want %q", i+2, name, want)
+		if name := typed.ColumnTypeDatabaseTypeName(i + 4); !strings.EqualFold(name, want) {
+			t.Errorf("column %d DatabaseTypeName = %q, want %q", i+4, name, want)
 		}
 	}
 }

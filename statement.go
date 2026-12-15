@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -41,7 +42,9 @@ type stmt struct {
 	// reported, so a prepared result returns the same Go types a direct query
 	// does instead of forcing binary for every column.
 	resultFormats []int16
-	closed        bool
+	// epoch is the connection's prepared-statement generation at Prepare time.
+	epoch  uint64
+	closed bool
 }
 
 // Prepare prepares a statement on the connection.
@@ -53,9 +56,17 @@ func (c *conn) Prepare(query string) (driver.Stmt, error) {
 // ParameterDescription is the authoritative NumInput, so no placeholder
 // scanning happens here.
 func (c *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	if err := validateQueryText(query); err != nil {
+		return nil, err
+	}
+	profile, _ := c.mode.profile()
+	if err := rejectMultiStatementCopy(query, profile); err != nil {
+		return nil, err
+	}
 	if c.netConn == nil {
 		return nil, driver.ErrBadConn
 	}
+	c.commandSent = false
 	if isCopyStatement(query) {
 		return c.prepareCopyIn(ctx, query)
 	}
@@ -72,7 +83,7 @@ func (c *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, e
 		rewritten, column, err := c.planGeneratedInsert(ctx, query)
 		switch {
 		case err != nil:
-			autoIDErr = err
+			autoIDErr = c.classifyCommandError(err)
 		case column != "":
 			generatedQuery = rewritten
 		}
@@ -105,6 +116,7 @@ func (c *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, e
 		generatedQuery: generatedQuery,
 		autoIDErr:      autoIDErr,
 		resultFormats:  c.resultFormats(columns),
+		epoch:          c.stmtEpoch.Load(),
 	}, nil
 }
 
@@ -201,6 +213,11 @@ func (s *stmt) Close() error {
 	if c.netConn == nil {
 		return nil
 	}
+	if c.stmtEpoch.Load() != s.epoch {
+		// A user DEALLOCATE ALL/DISCARD ALL already removed the server
+		// statement; there is nothing left to close.
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), stmtCloseTimeout)
 	defer cancel()
 	if err := c.beginCommand(ctx); err != nil {
@@ -236,6 +253,9 @@ func (s *stmt) Query(args []driver.Value) (driver.Rows, error) {
 
 // ExecContext runs the prepared statement with positional arguments.
 func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	if err := s.ensurePrepared(ctx); err != nil {
+		return nil, err
+	}
 	s.conn.markSessionStateStatement(s.query)
 	args, outputs := extractOutArguments(args)
 	if len(outputs) > 0 {
@@ -284,6 +304,9 @@ func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (drive
 
 // QueryContext runs the prepared statement and returns rows.
 func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	if err := s.ensurePrepared(ctx); err != nil {
+		return nil, err
+	}
 	s.conn.markSessionStateStatement(s.query)
 	// A sql.Out argument cannot be returned by a query, so it is rejected with
 	// the same error the cached path reports instead of reaching the encoder as
@@ -314,6 +337,48 @@ func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driv
 		return nil, s.conn.classifyCommandError(err)
 	}
 	return newRows(s.conn, columns, ready), nil
+}
+
+// ensurePrepared re-creates this statement on the same connection after a user
+// DEALLOCATE ALL/DISCARD ALL advanced the connection epoch. The caller asked
+// for the session-level reset, so a cached handle must be re-parsed instead of
+// binding a name the server no longer knows. A duplicate-name error means the
+// statement still exists (the reset statement failed before deallocating) and
+// the old metadata remains valid.
+func (s *stmt) ensurePrepared(ctx context.Context) error {
+	c := s.conn
+	if c.stmtEpoch.Load() == s.epoch {
+		return nil
+	}
+	if c.netConn == nil || s.closed {
+		return driver.ErrBadConn
+	}
+	if err := c.beginCommand(ctx); err != nil {
+		return err
+	}
+	c.commandSent = true
+	steps := []wireStep{
+		{typ: wire.MsgParse, payload: wire.EncodeParse(s.name, s.query, nil)},
+		{typ: wire.MsgDescribe, payload: wire.EncodeDescribe('S', s.name)},
+		{typ: wire.MsgSync},
+	}
+	if err := c.writeSteps(steps); err != nil {
+		c.retire()
+		return c.classifyCommandError(err)
+	}
+	paramOIDs, columns, err := c.readPrepared()
+	if err != nil {
+		var serverErr *Error
+		if errors.As(err, &serverErr) && serverErr.Code == "42P05" {
+			s.epoch = c.stmtEpoch.Load()
+			return nil
+		}
+		return c.classifyCommandError(err)
+	}
+	s.paramOIDs = paramOIDs
+	s.resultFormats = c.resultFormats(columns)
+	s.epoch = c.stmtEpoch.Load()
+	return nil
 }
 
 // bindValues maps named/positional arguments onto the statement plan and
@@ -401,6 +466,9 @@ func (c *conn) resultFormats(columns []wire.ColumnDescription) []int16 {
 func (c *conn) binaryResultVerified(oid uint32) bool {
 	schema, name, ok := c.codecName(oid)
 	if !ok {
+		return false
+	}
+	if schema == schemaPGCatalog && name == pgTypeInterval && !c.intervalBinaryVerified() {
 		return false
 	}
 	return binaryLayoutKnown(c.mode, schema, name)

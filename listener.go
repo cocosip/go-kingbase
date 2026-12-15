@@ -96,7 +96,7 @@ func NewListener(ctx context.Context, cfg *Config, channels ...string) (*Listene
 	listener := &Listener{
 		conn:     connection,
 		channels: channels,
-		wake:     make(chan struct{}, 1),
+		wake:     make(chan struct{}),
 	}
 	if connection.noticeDropped.Load() {
 		// A notification arrived while the subscription was still being
@@ -140,11 +140,12 @@ func (l *Listener) Next(ctx context.Context) (Notification, error) {
 			l.mu.Unlock()
 			return Notification{}, err
 		}
+		wake := l.wake
 		l.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return Notification{}, ctx.Err()
-		case <-l.wake:
+		case <-wake:
 		}
 	}
 }
@@ -172,6 +173,8 @@ func (l *Listener) closeConn() {
 // the wire, so a listener answers no commands after LISTEN.
 func (l *Listener) read() {
 	defer l.closeConn()
+	l.conn.backgroundReader.Store(true)
+	defer l.conn.backgroundReader.Store(false)
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			// A notice handler runs on this reader, where no caller exists to
@@ -246,8 +249,8 @@ func (l *Listener) fail(err error) {
 }
 
 func (l *Listener) signal() {
-	select {
-	case l.wake <- struct{}{}:
-	default:
-	}
+	l.mu.Lock()
+	close(l.wake)
+	l.wake = make(chan struct{})
+	l.mu.Unlock()
 }

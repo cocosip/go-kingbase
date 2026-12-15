@@ -118,10 +118,22 @@ func TestLiveEvidenceMatrix(t *testing.T) {
 	}
 	record("settings", settings)
 	// V18: scalar/temporal boundary values in the mode's own spelling.
-	record("boundaries", captureBoundaries(ctx, conn, meta.Mode))
+	boundaries := captureBoundaries(ctx, conn, meta.Mode)
+	record("boundaries", boundaries)
+	for _, name := range []string{"interval", "timestamptz"} {
+		if strings.HasPrefix(boundaries[name], "error:") {
+			t.Errorf("%s boundary probe failed: %s", name, boundaries[name])
+		}
+	}
 
 	// V19: transaction state, read-only rejection and reset recovery.
-	record("transactions", captureTransactions(ctx, conn))
+	transactions := captureTransactions(ctx, conn)
+	record("transactions", transactions)
+	if transactions["query"] != "1" || transactions["commit"] != "ok" ||
+		transactions["recovery"] != "ok 1" ||
+		!strings.HasPrefix(transactions["read_only_write"], "rejected: ") {
+		t.Errorf("transaction evidence is not the accepted outcome: %v", transactions)
+	}
 
 	if dir := os.Getenv("KINGBASE_TEST_ARTIFACT_DIR"); dir != "" {
 		data, err := json.MarshalIndent(report, "", "  ")

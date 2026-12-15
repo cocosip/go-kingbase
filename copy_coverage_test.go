@@ -254,6 +254,7 @@ func TestCopyCovFormatOptionBranches(t *testing.T) {
 		{"COPY t FROM STDIN WITH (FORMAT)", copyFormatText, false, true},
 		{"COPY t FROM STDIN WITH (FORMAT xml)", copyFormatText, false, true},
 		{"COPY t FROM STDIN -- note", copyFormatText, false, false},
+		{"COPY t FROM STDIN WHERE label = csv", copyFormatText, false, false},
 	} {
 		format, explicit, err := copyFormatOption(tc.query)
 		if (err != nil) != tc.wantErr {
@@ -351,13 +352,20 @@ func TestCopyCovTextFramingOptionBranches(t *testing.T) {
 	}{
 		{"COPY t", '\t', `\N`, false},
 		{"COPY t FROM STDIN WITH (FORMAT '')", '\t', `\N`, false},
-		{"COPY t FROM STDIN WITH (NULL '')", '\t', `\N`, false},
+		{"COPY t FROM STDIN WITH (NULL '')", '\t', `\N`, true},
+		{`COPY t FROM STDIN WITH (NULL 'O''Brien')`, '\t', "O'Brien", false},
+		{`COPY t FROM STDIN WITH (NULL E'\116')`, '\t', "N", false},
+		{`COPY t FROM STDIN WITH (NULL E'\v')`, '\t', "\v", false},
+		{`COPY t FROM STDIN WITH (NULL E'\x4e')`, '\t', "N", false},
+		{`COPY t FROM STDIN WITH (NULL 'a|', DELIMITER '|')`, '\t', `\N`, true},
+		{`COPY t FROM STDIN WITH (NULL E'a\n')`, '\t', `\N`, true},
 		{`COPY t FROM STDIN WITH (NULL "a""b")`, '\t', `a"b`, false},
 		{"COPY t FROM STDIN WITH (FORMAT csv) -- trailing", '\t', `\N`, false},
 		{"COPY t FROM STDIN -- note\n WITH (DELIMITER '|')", '|', `\N`, false},
 		{"COPY t FROM STDIN WITH (ENCODING, FORMAT csv)", '\t', `\N`, true},
 		{"COPY t FROM STDIN WITH (ENCODING 0)", '\t', `\N`, true},
 		{"COPY t FROM STDIN WITH (ENCODING NULL 'x')", '\t', `\N`, true},
+		{`COPY t FROM STDIN WHERE header = 'x'`, '\t', `\N`, false},
 	} {
 		framing, err := copyTextFramingOption(tc.query)
 		if (err != nil) != tc.wantErr {
@@ -399,8 +407,15 @@ func TestCopyCovUnescapeOption(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unescapeCopyOption: %v", err)
 	}
-	if want := "a\r\t\b\fvz"; got != want {
+	if want := "a\r\t\b\f\vz"; got != want {
 		t.Errorf("unescapeCopyOption = %q, want %q", got, want)
+	}
+	got, err = unescapeCopyOption(`\101\x42\u0043\U00000044`)
+	if err != nil {
+		t.Fatalf("unescapeCopyOption numeric escapes: %v", err)
+	}
+	if want := "ABCD"; got != want {
+		t.Errorf("unescapeCopyOption numeric escapes = %q, want %q", got, want)
 	}
 }
 
@@ -644,6 +659,10 @@ func TestCopyCovReadResultFailures(t *testing.T) {
 		{"asynchronous error", copyCovFrame(wire.MsgParameterStatus, []byte("no-nul")), "ParameterStatus"},
 		{"malformed completion tag", copyCovFrame(wire.MsgCommandComplete, []byte("COPY")), "malformed CommandComplete"},
 		{"malformed ready status", copyCovFrame(wire.MsgReadyForQuery, nil), "malformed ReadyForQuery"},
+		{"unknown ready status", copyCovScript(
+			copyCovFrame(wire.MsgCommandComplete, []byte("COPY 0\x00")),
+			copyCovFrame(wire.MsgReadyForQuery, []byte{'X'}),
+		), "malformed ReadyForQuery status"},
 		{"missing completion tag", copyCovScript(copyCovNoticeFrame(), copyCovReadyFrame(wire.StatusInTransaction)), "without a completion tag"},
 		{"unexpected message", copyCovFrame(wire.MsgDataRow, nil), "unexpected message"},
 	} {
@@ -655,8 +674,13 @@ func TestCopyCovReadResultFailures(t *testing.T) {
 				t.Fatalf("prepareCopyIn: %v", err)
 			}
 			ci := prepared.(*copyIn)
-			if _, err := ci.Exec(nil); err == nil || !strings.Contains(err.Error(), tc.want) {
+			_, err = ci.Exec(nil)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("finish Exec error = %v, want one containing %q", err, tc.want)
+			}
+			var uncertainErr *UncertainError
+			if !errors.As(err, &uncertainErr) {
+				t.Errorf("completion failure = %v, want *UncertainError", err)
 			}
 			if c.netConn != nil {
 				t.Error("a failed completion left the connection reusable")
@@ -885,8 +909,8 @@ func TestCopyCovCopyInCloseAndFinish(t *testing.T) {
 	}
 	done3 := make(chan struct{})
 	close(done3)
-	if result, err := (&copyIn{conn: &conn{}, done: done3}).finish(); err != nil || result != nil {
-		t.Errorf("finish after the server ended the stream = %v, %v, want nil, nil", result, err)
+	if result, err := (&copyIn{conn: &conn{}, done: done3}).finish(); err != nil || result == nil {
+		t.Errorf("finish after the server ended the stream = %v, %v, want a result and nil error", result, err)
 	}
 	flushDone := make(chan struct{})
 	flushConn := copyCovNewConn(nil, copyCovDoneSink(flushDone, errors.New("write boom")))

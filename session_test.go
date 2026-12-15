@@ -5,7 +5,6 @@ import (
 	"database/sql/driver"
 	"errors"
 	"net"
-	"strings"
 	"testing"
 	"time"
 
@@ -151,8 +150,8 @@ func TestResetSessionRestoresDirtySessionState(t *testing.T) {
 		if !ok {
 			return
 		}
-		if sql, err := wire.DecodeQuery(payload); err != nil || !strings.Contains(sql, "RESET ALL") {
-			peer.Errorf("reset query = %q, err %v, want the session baseline reset", sql, err)
+		if sql, err := wire.DecodeQuery(payload); err != nil || sql != sessionResetSQL {
+			peer.Errorf("reset query = %q, err %v, want %q", sql, err, sessionResetSQL)
 			return
 		}
 		for _, tag := range []string{"SET", "SET", "SET", "SET"} {
@@ -209,9 +208,15 @@ func TestSessionStateChangingSQL(t *testing.T) {
 		{"DEALLOCATE p", true},
 		{"CREATE TEMP TABLE t (id int)", true},
 		{"CREATE TEMPORARY TABLE t (id int)", true},
+		{"CREATE GLOBAL TEMPORARY TABLE t (id int)", true},
+		{"CREATE LOCAL TEMP TABLE t (id int)", true},
+		{"CREATE OR REPLACE TEMP VIEW v AS SELECT 1", true},
+		{"CREATE TABLE temp (id int)", false},
 		{"SELECT set_config('search_path', 'app', false)", true},
 		{"SELECT pg_advisory_lock(42)", true},
 		{"SELECT pg_advisory_lock_shared(42)", true},
+		{"SELECT pg_try_advisory_lock(42)", true},
+		{"SELECT pg_try_advisory_lock_shared(42)", true},
 		{"SELECT 1", false},
 		{"INSERT INTO t VALUES (1)", false},
 		{"UPDATE t SET x = 1", false},
@@ -219,11 +224,33 @@ func TestSessionStateChangingSQL(t *testing.T) {
 		{"SELECT 'SET search_path TO app'", false},
 		{"BEGIN; SET search_path TO app", true},
 		{"SELECT 1; CREATE TEMP TABLE t (id int)", true},
+		{"SELECT 1 -- note\r; SET search_path TO app", true},
 		{"COPY t FROM STDIN", false},
 		{"", false},
 	} {
 		if got := sessionStateChangingSQL(tc.query); got != tc.want {
 			t.Errorf("sessionStateChangingSQL(%q) = %t, want %t", tc.query, got, tc.want)
+		}
+	}
+}
+
+// TestSessionDropsPreparedStatements pins the statements that remove the
+// server-side handles the driver caches: DEALLOCATE ALL and DISCARD ALL.
+func TestSessionDropsPreparedStatements(t *testing.T) {
+	for _, tc := range []struct {
+		query string
+		want  bool
+	}{
+		{"DEALLOCATE ALL", true},
+		{"deallocate prepare all", true},
+		{"DISCARD ALL", true},
+		{"DEALLOCATE p", false},
+		{"DISCARD PLANS", false},
+		{"SELECT 1; DEALLOCATE ALL", true},
+		{"SELECT 'DISCARD ALL'", false},
+	} {
+		if got := sessionDropsPreparedStatements(tc.query); got != tc.want {
+			t.Errorf("sessionDropsPreparedStatements(%q) = %t, want %t", tc.query, got, tc.want)
 		}
 	}
 }

@@ -298,6 +298,20 @@ func TestArrayScanTemporalElements(t *testing.T) {
 	}
 }
 
+// TestArrayScanTemporalRejectsOutOfRangeYear keeps the element parser on the
+// same 1..9999 year policy as the scalar timestamp decoder.
+func TestArrayScanTemporalRejectsOutOfRangeYear(t *testing.T) {
+	for _, source := range []string{
+		`{"0000-01-01 00:00:00"}`,
+		`{"9999-12-31 23:59:59-05"}`,
+	} {
+		var got Array[time.Time]
+		if err := got.Scan(source); err == nil {
+			t.Errorf("Scan(%q) = %v, want an out-of-range year rejection", source, got.Elements)
+		}
+	}
+}
+
 // TestArrayScanTemporalElementOffsets proves an offset-bearing temporal element
 // is decoded as the instant it names, matching the scalar timestamptz path, and
 // that a historical sub-minute offset survives instead of being truncated to
@@ -659,6 +673,7 @@ func TestArrayValueEncodesScalarKinds(t *testing.T) {
 	}{
 		{"floats", Array[float64]{Valid: true, Elements: []float64{1.5, -0.25}}, `{"1.5","-0.25"}`},
 		{"booleans", Array[bool]{Valid: true, Elements: []bool{true, false}}, `{"true","false"}`},
+		{"uint64 high", Array[uint64]{Valid: true, Elements: []uint64{^uint64(0)}}, `{"18446744073709551615"}`},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {

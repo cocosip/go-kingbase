@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/cocosip/go-kingbase/internal/auth"
 	"github.com/cocosip/go-kingbase/internal/sm3"
 	"github.com/cocosip/go-kingbase/internal/wire"
 )
@@ -148,7 +149,7 @@ func (c *Conn) AuthenticateSCRAM(password string, options SCRAMOptions) (clientF
 	}
 	clientFinalWithoutProof := clientFinal[:proofIndex]
 
-	saltedPassword, err := pbkdf2.Key(sha256.New, password, salt, iterations, sha256.Size)
+	saltedPassword, err := pbkdf2.Key(sha256.New, auth.PrepareSCRAMPassword(password), salt, iterations, sha256.Size)
 	if err != nil {
 		return clientFinal, fmt.Errorf("testpeer: derive salted password: %w", err)
 	}

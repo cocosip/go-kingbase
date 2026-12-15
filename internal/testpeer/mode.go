@@ -6,6 +6,14 @@ import (
 	"github.com/cocosip/go-kingbase/internal/wire"
 )
 
+// modeSettingsQueryText mirrors the driver's qualified mode-discovery query.
+const modeSettingsQueryText = `SELECT name, setting FROM pg_catalog.pg_settings
+ WHERE name IN ('database_mode','server_version','server_version_num')`
+
+func isModeSettingsQuery(sql string) bool {
+	return strings.TrimSpace(sql) == modeSettingsQueryText
+}
+
 // SetModeReport sets the database_mode the auto responder reports for the
 // driver's discovery candidates; an empty value disables the responder so a
 // script can observe or fail those queries itself.
@@ -23,7 +31,7 @@ func (c *Conn) answerModeQuery(typ wire.MsgType, payload []byte) (bool, error) {
 	if err != nil {
 		return false, nil
 	}
-	if strings.Contains(sql, "pg_catalog.pg_settings") {
+	if isModeSettingsQuery(sql) {
 		if err := c.RowDescription([]wire.ColumnDescription{
 			{Name: "name", TypeOID: 25, TypeLen: -1, TypeMod: -1, Format: 0},
 			{Name: "setting", TypeOID: 25, TypeLen: -1, TypeMod: -1, Format: 0},

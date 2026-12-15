@@ -547,3 +547,15 @@ func TestUnknownNetworkIsRejected(t *testing.T) {
 		t.Fatal("validate accepted network udp")
 	}
 }
+
+// TestURLHostListDecodesPercentEscapesOnce proves each host-list element uses
+// the same URL decoding and validation as a single-host authority.
+func TestURLHostListDecodesPercentEscapesOnce(t *testing.T) {
+	cfg := mustParse(t, "kingbase://alice@b%C3%BCcher,h2/db?sslmode=disable")
+	if len(cfg.Hosts) != 2 || cfg.Hosts[0] != "bücher" || cfg.Hosts[1] != "h2" {
+		t.Fatalf("Hosts = %q, want [bücher h2]", cfg.Hosts)
+	}
+	if _, err := ParseConfig("kingbase://alice@bad%zz,h2/db?sslmode=disable"); err == nil {
+		t.Fatal("ParseConfig accepted an invalid host escape in the host list")
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"reflect"
 	"strings"
+	"time"
 )
 
 // outArgument is the driver-internal form of sql.Out. It keeps the destination
@@ -42,7 +43,35 @@ func newOutArgument(out sql.Out) (outArgument, error) {
 		}
 		input = converted
 	}
+	if !outDestinationSupported(dest) {
+		return outArgument{}, fmt.Errorf("sql.Out.Dest type %s is not supported", dest.Type())
+	}
 	return outArgument{dest: dest, input: input}, nil
+}
+
+// outDestinationSupported reports whether assignOutValue can ever assign a
+// standard driver value to dest. Rejecting an unsupported destination here is
+// the pre-execution check; a custom type must implement sql.Scanner.
+func outDestinationSupported(dest reflect.Value) bool {
+	if dest.CanAddr() && dest.CanInterface() {
+		if _, ok := dest.Addr().Interface().(sql.Scanner); ok {
+			return true
+		}
+	}
+	typ := dest.Type()
+	if typ == reflect.TypeFor[time.Time]() {
+		return true
+	}
+	switch typ.Kind() {
+	case reflect.Interface, reflect.String, reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64:
+		return true
+	case reflect.Slice:
+		return typ.Elem().Kind() == reflect.Uint8
+	}
+	return false
 }
 
 // extractOutArguments removes sql.Out wrappers before parameter planning. Only

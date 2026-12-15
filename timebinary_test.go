@@ -70,6 +70,11 @@ func TestTimetzBinaryMatchesText(t *testing.T) {
 	if _, ok := timetzBinaryValue(timetzPayload(0, maxTimeZoneSeconds+1)); ok {
 		t.Error("out-of-range timetz zone accepted")
 	}
+	for _, zone := range []int32{maxTimeZoneSeconds, -maxTimeZoneSeconds} {
+		if _, ok := timetzBinaryValue(timetzPayload(0, zone)); ok {
+			t.Errorf("timetz zone %d accepted, want the exclusive limit", zone)
+		}
+	}
 }
 
 func TestTimeBinaryMalformedAndMetadata(t *testing.T) {

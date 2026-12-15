@@ -50,6 +50,9 @@ func TestTextValueConversionErrors(t *testing.T) {
 		data string
 	}{
 		{"bool", pgTypeBool, "maybe"},
+		{"int2 over", pgTypeInt2, "40000"},
+		{"int4 over", pgTypeInt4, "3000000000"},
+		{"oid negative", pgTypeOid, "-1"},
 		{"int4", pgTypeInt4, "x"},
 		{"tinyint", pgTypeTinyint, "999"},
 		{"float8", pgTypeFloat8, "x"},

@@ -26,6 +26,13 @@ var (
 // extended protocol; a statement without arguments uses the simple query
 // protocol.
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if err := validateQueryText(query); err != nil {
+		return nil, err
+	}
+	profile, _ := c.mode.profile()
+	if err := rejectMultiStatementCopy(query, profile); err != nil {
+		return nil, err
+	}
 	// Only a send makes the outcome uncertain, so a failure before that point
 	// must not inherit the previous command's classification.
 	c.commandSent = false
@@ -77,6 +84,13 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 
 // ExecContext runs a statement and returns its completion result.
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if err := validateQueryText(query); err != nil {
+		return nil, err
+	}
+	profile, _ := c.mode.profile()
+	if err := rejectMultiStatementCopy(query, profile); err != nil {
+		return nil, err
+	}
 	c.commandSent = false
 	if isCopyStatement(query) {
 		if isCopyToFileStatement(query) {
@@ -108,7 +122,7 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 	if c.cfg != nil && c.cfg.GetLastInsertID {
 		planned, column, err := c.planGeneratedInsert(ctx, query)
 		if err != nil {
-			return nil, err
+			return nil, c.classifyCommandError(err)
 		}
 		if column != "" {
 			query = planned
@@ -125,6 +139,16 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 		return nil, c.classifyCommandError(err)
 	}
 	return commandResult, nil
+}
+
+// validateQueryText rejects a NUL byte before statement text reaches a
+// length-prefixed protocol field whose C-string payload would be truncated or
+// reinterpreted by the server.
+func validateQueryText(query string) error {
+	if strings.IndexByte(query, 0) >= 0 {
+		return errors.New("kingbase: SQL statement contains a NUL byte")
+	}
+	return nil
 }
 
 // classifyCommandError marks post-send failures as execution-uncertain. A
@@ -282,6 +306,10 @@ func (c *conn) handleAsync(typ wire.MsgType, payload []byte) (bool, error) {
 			if err := checkDateStyle(value); err != nil {
 				return true, err
 			}
+		}
+		if strings.EqualFold(name, intervalStyleParameter) &&
+			!strings.EqualFold(strings.TrimSpace(value), "postgres") {
+			return true, fmt.Errorf("kingbase: server IntervalStyle %s is not supported mid-session; prepared interval results would change spelling", boundedValue(value))
 		}
 		if err := c.setParameter(name, value); err != nil {
 			return true, err
@@ -571,6 +599,10 @@ func (c *conn) collectCommandResult(capture bool) (driver.Result, error) {
 			result.tag = tag
 			if affected, ok := parseCommandTag(tag); ok {
 				result.rowsAffected = affected
+			} else {
+				// Exec reports the final command tag, not a count left over
+				// from an earlier statement in the same simple-query batch.
+				result.rowsAffected = -1
 			}
 		case wire.MsgRowDescription:
 			if !capture {

@@ -437,6 +437,8 @@ func (c *Conn) readPassword() (string, error) {
 var startupParameterDefaults = [][2]string{
 	{"client_encoding", "UTF8"},
 	{"DateStyle", "ISO"},
+	{"IntervalStyle", "postgres"},
+	{"standard_conforming_strings", "on"},
 }
 
 // StartupOK sends AuthenticationOk, the supplied parameter statuses (plus the

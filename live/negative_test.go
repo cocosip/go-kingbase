@@ -49,14 +49,17 @@ func TestLiveWrongPasswordRejected(t *testing.T) {
 		t.Fatalf("the probe failed before authentication: %v", err)
 	}
 	var serverErr *kingbase.Error
-	if errors.As(err, &serverErr) {
-		if serverErr.Code == "" {
-			t.Errorf("authentication error has no SQLSTATE: %+v", serverErr)
-		}
-		t.Logf("wrong-password rejection: SQLSTATE %q: %s", serverErr.Code, serverErr.Message)
-		return
+	if !errors.As(err, &serverErr) {
+		t.Fatalf("wrong-password rejection = %T %v, want a definite *kingbase.Error", err, err)
 	}
-	t.Logf("wrong-password rejection type %T: %v", err, err)
+	var uncertainErr *kingbase.UncertainError
+	if errors.As(err, &uncertainErr) {
+		t.Fatalf("wrong-password rejection is execution-uncertain: %v", err)
+	}
+	if serverErr.Code != "28P01" {
+		t.Fatalf("wrong-password SQLSTATE = %q, want 28P01", serverErr.Code)
+	}
+	t.Logf("wrong-password rejection: SQLSTATE %q: %s", serverErr.Code, serverErr.Message)
 }
 
 // TestLiveBackendTerminationRecovery proves that a server-side backend kill is

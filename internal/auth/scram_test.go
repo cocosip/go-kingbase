@@ -64,9 +64,9 @@ func TestSCRAMPasswordAppliesMappingTables(t *testing.T) {
 		{"emoji kept", "pencil🔑", "pencil🔑"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			got := prepareSCRAMPassword(testCase.input)
+			got := PrepareSCRAMPassword(testCase.input)
 			if got != testCase.want {
-				t.Errorf("prepareSCRAMPassword(%q) = %q, want %q", testCase.input, got, testCase.want)
+				t.Errorf("PrepareSCRAMPassword(%q) = %q, want %q", testCase.input, got, testCase.want)
 			}
 		})
 	}
@@ -87,27 +87,30 @@ func TestSCRAMPasswordKeepsProhibitedInputRaw(t *testing.T) {
 		{"c1 control", "pen\u0085cil"},
 		{"private use", "pen\ue000cil"},
 		{"non-character", "pen\ufdd0cil"},
+		{"bmp non-character FFFE", "pen\ufffecil"},
+		{"bmp non-character FFFF", "pen\uffffcil"},
+		{"mapped plus prohibited", "pen\u00adcil\ufffe"},
 		{"bidi override", "pen\u202ecil"},
 		{"left-to-right mark", "pen\u200ecil"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			if got := prepareSCRAMPassword(testCase.input); got != testCase.input {
-				t.Fatalf("prepareSCRAMPassword(%q) = %q, want the raw password", testCase.input, got)
+			if got := PrepareSCRAMPassword(testCase.input); got != testCase.input {
+				t.Fatalf("PrepareSCRAMPassword(%q) = %q, want the raw password", testCase.input, got)
 			}
 		})
 	}
 	// Invalid UTF-8 is likewise used unchanged.
 	invalid := "pen\xffcil"
-	if got := prepareSCRAMPassword(invalid); got != invalid {
-		t.Fatalf("prepareSCRAMPassword(invalid UTF-8) = %q, want the raw bytes", got)
+	if got := PrepareSCRAMPassword(invalid); got != invalid {
+		t.Fatalf("PrepareSCRAMPassword(invalid UTF-8) = %q, want the raw bytes", got)
 	}
 }
 
 // TestSCRAMRFCVectorStillMatches proves the RFC 7677 vector is unchanged by the
 // preparation step: an ASCII password prepares to itself.
 func TestSCRAMRFCVectorStillMatches(t *testing.T) {
-	if got := prepareSCRAMPassword(scramTestPassword); got != scramTestPassword {
-		t.Fatalf("prepareSCRAMPassword(%q) = %q; the RFC vector password must prepare to itself", scramTestPassword, got)
+	if got := PrepareSCRAMPassword(scramTestPassword); got != scramTestPassword {
+		t.Fatalf("PrepareSCRAMPassword(%q) = %q; the RFC vector password must prepare to itself", scramTestPassword, got)
 	}
 }
 

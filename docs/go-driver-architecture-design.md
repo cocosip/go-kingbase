@@ -232,17 +232,17 @@ Classic Rows.Next exposes only nil, bool, int64, float64, string, []byte and tim
 | signed integers, tinyint, uint4 | int64 | enforce database range; SQLServer tinyint 0..255, others their verified signed range |
 | database uint8 / unsigned BIGINT | string | decimal digits for full uint64 range, including above MaxInt64; stable ScanType |
 | SQLServer boolean BIT | bool | NULL is nil; bool/sql.NullBool destinations work; do not coerce longer bit strings |
-| BIT/VARBIT bit strings | []byte | preserve bit count and leading zeros in verified format |
+| BIT/VARBIT bit strings | string | preserve bit count and leading zeros in verified format |
 | numeric/decimal/money | string | exact decimal representation; no float conversion; callers can use decimal Scanner |
 | real/float | float64 | enforce verified database range/precision; accept special values only where supported |
 | text/nchar/nvarchar/longtext family, uuid/json/xml/inet | string | preserve verified textual form and encoding; no implicit JSON/XML parsing |
-| interval | string | preserve accepted textual interval fields/precision; no implicit conversion to a fixed duration |
+| interval | string | preserve accepted textual interval fields/precision; no implicit conversion to a fixed duration; prepared results use text unless the server reports `IntervalStyle=postgres` |
 | date | time.Time | calendar midnight in UTC, no session-zone shift; reject invalid/zero/out-of-Go-range dates unless an accepted explicit fallback exists |
 | time without date | string | preserve wall clock, fractional precision and valid negative/duration/>24h forms; no invented date |
 | timestamp/datetime | time.Time | distinguish wall-clock without timezone (UTC carrier, no implicit session conversion) from an instant with timezone; datetime is not implicitly civil |
 | year | int64 | only verified YYYY or YYYY-MM-DD forms; validate full syntax/range |
 | binary/varbinary/bytea/blob | []byte | decode only verified actual type/format, not every 0x-prefixed string |
-| arrays/composites | text []byte | explicit Scanner/Valuer helpers for typed access; preserve dimensions/lower bounds/NULLs/delimiters/quoting |
+| arrays/composites | text string / binary []byte | opaque fallback; explicit Array Scanner/Valuer helpers provide typed access and preserve dimensions/lower bounds/NULLs/delimiters/quoting |
 | unknown type/OID | text string / binary []byte | selected format decides; absent OID gives empty type name |
 
 ScanType describes the default value, not the final user destination. Standard sql.Null* destinations handle nil. Typed helpers require round-trip acceptance; allocating []T does not establish general Scan compatibility.
@@ -275,7 +275,7 @@ The binary parameter format is the target type's own receive payload, so a targe
 ### 7.4 Metadata
 
 - DatabaseTypeName is the uppercase actual catalog/backend type without length suffix, not a unified PG alias; preserve exact qualified identity privately. Unknown OID returns empty name. The SQLServer-mode character families keep their sys spelling (`VARCHARBYTE`, `BPCHARBYTE`) rather than the PG alias.
-- Nullable is (true,true) for known nullable, (false,true) for known nonnullable, (false,false) for unknown. Base-table NOT NULL alone does not prove outer-join/expression nullability; PG RowDescription generally leaves it unknown.
+- Nullable is always (true,false): RowDescription carries no nullability flag, so a schema tool that needs it must read `information_schema.columns`.
 - Length/precision/scale report ok honestly. Length is a character count: only a character type with a declared length (varchar/char/bpchar from the typmod, plus the SQLServer-mode nchar/nvarchar/varcharbyte/bpcharbyte sys family) reports `(n,true)`, while a fixed-width type reports unknown instead of its catalog byte width and an unbounded type (`nvarchar(max)`) reports unknown. MySQL field byte length is not automatically a character count; integer display width is not precision.
 - ScanType follows §7.1 consistently, independent of caller Scanner. A text-preserving special-value policy must be selected before decoding, not changed only on an exceptional row.
 
@@ -287,7 +287,7 @@ Share one parser for $n, ?, @name and :name, allowing one style per statement. R
 
 The meaning of ? is profile/session-specific. If an accepted operator is ambiguous with question binding, reject that style and require $n/named binds; do not infer arbitrary Kingbase operator support from PG. Lexical-setting changes must synchronize context or retire/reject; no rewritten-SQL cache across incompatible settings. enable_question_placeholder is a candidate setting to verify per backend.
 
-NumInput counts logical inputs: $n requires positive contiguous indexes and uses the greatest index; repeated names use one argument; each positional ? uses one. SQLServer convenience calls use -1 but still validate the binding plan. Missing/unused names and duplicate supplied names fail deterministically. For MySQL, SELECT $2,$1,$2 becomes SELECT ?,?,? with [arg2,arg1,arg2]; @x+@x expands one value twice. Zero-argument SQL is preserved.
+NumInput counts logical inputs: $n requires positive contiguous indexes and uses the greatest index; repeated names use one argument; each positional ? uses one. SQLServer convenience calls use -1 but still validate the binding plan. Missing/unused names and duplicate supplied names fail deterministically. Explicit $n passes through and binds positionally in every mode; the non-PG profiles treat `:n`/`@var` as server-native binds with the server-owned count, while the PG profile expands `:name`/`@name` with repeated names sharing one argument. Zero-argument SQL is preserved.
 
 Required lexical cases include quoted a?b in backticks, [a:b], escaped closing brackets, comments with binds, repeated/reversed binds and dollar-quoted routine bodies. Unterminated/ambiguous input fails before execution.
 
@@ -357,7 +357,7 @@ SessionResetter runs before reuse, not at return; Validator can reject a poisone
 
 An idle returned session may remain dirty until checkout. The driver marks a connection when it sends a statement that can change state beyond its transaction (`SET`/`RESET`, `LISTEN`/`UNLISTEN`, cursor/`PREPARE`/`DEALLOCATE`/`CLOSE`, `CREATE TEMP`, and the session-scoped advisory-lock functions); before the next user's command, a verified reset restores session authorization and settings, closes cursors, unlistens, releases session advisory locks, discards plans and drops temporary tables. `DISCARD ALL` is not used because it would deallocate the prepared statements the pool reuses, so the reset composes the individual statements; the set was verified on the live four-mode deployment (V19). State changed inside a server-side function the driver cannot observe is not detected. Reset obeys the checkout context plus a cleanup ceiling of 5 seconds; failure or an unknown state retires the session.
 
-Local prepared handles must be invalidated/reprepared if server reset destroys them. Rows.Close/cleanup drains to ReadyForQuery (PG) or the accepted MySQL terminal state within the cleanup budget; failed recovery marks invalid without making a possibly executed write retryable (§11). Catalog refresh is separate (§5.2).
+Local prepared handles are re-parsed on next use when a caller's `DEALLOCATE ALL`/`DISCARD ALL` destroys them (a duplicate-name reply means the old statement survived); if the connection cannot be repaired they are invalidated. Rows.Close/cleanup drains to ReadyForQuery (PG) or the accepted MySQL terminal state within the cleanup budget; failed recovery marks invalid without making a possibly executed write retryable (§11). Catalog refresh is separate (§5.2).
 
 ### 10.2 Transactions and cancellation
 
@@ -371,9 +371,9 @@ MySQL initially cancels by aborting/retiring the physical session. KILL QUERY is
 
 Initial PG text import retains official helper shape: CopyIn(table,columns...) and CopyInSchema(schema,table,columns...) return a statement string. Prepare on a pinned transaction, Exec rows, zero-argument Exec to flush/finish, observe server completion, then close. It is not a returned writer. Quote identifiers separately and encode values through COPY, not SQL concatenation.
 
-V9 covers NULL/delimiter/newline/backslash, row/flush/Close/trailing errors, cancellation and transaction status. No success before completion. Import error does not itself roll back the caller transaction.
+V9 covers NULL/delimiter/newline/backslash, row/flush/Close/trailing errors, cancellation and transaction status. No success before completion. Import error does not itself roll back the caller transaction; a server-detected error ends copy-in mode with ReadyForQuery and the connection stays available for the caller's rollback, while late copy messages are dropped by the protocol.
 
-Export (F-706) reads `COPY ... TO STDOUT` through `QueryContext` and returns one column, `copy`, whose values are protocol chunks: concatenate them for the payload. Chunk boundaries follow messages, not rows or lines, and the payload stays opaque, so text and binary output use the same call. The driver rejects the forms it cannot honour instead of faking a stream: `Exec` (payload would be discarded), a prepared statement (the extended protocol has no streaming row set), statement arguments (COPY has no placeholders), a COPY inside a multi-statement query (it is not the first statement), and a server-side `COPY ... TO <file>` (completion without data). Closing early drains to ReadyForQuery, so an abandoned export still leaves a reusable session. KingbaseES writes its own binary header signature (`KBCOPY`) rather than PostgreSQL `PGCOPY`; the driver never inspects or rewrites the payload.
+Export (F-706) reads `COPY ... TO STDOUT` through `QueryContext` and returns one column, `copy`, whose values are protocol chunks: concatenate them for the payload. Chunk boundaries follow messages, not rows or lines, and the payload stays opaque, so text and binary output use the same call. The driver rejects the forms it cannot honour instead of faking a stream: `Exec` (payload would be discarded), a prepared statement (the extended protocol has no streaming row set), statement arguments (COPY has no placeholders), a COPY combined with any other statement, and a server-side `COPY ... TO <file>` (completion without data). Closing early drains to ReadyForQuery, so an abandoned export still leaves a reusable session. KingbaseES writes its own binary header signature (`KBCOPY`) rather than PostgreSQL `PGCOPY`; the driver never inspects or rewrites the payload.
 
 Raw import (F-707) uses the same statement shape with an explicit `FORMAT`: `CopyInRaw`/`CopyInRawBinary` (plus schema variants) make every `Exec` argument one payload chunk that the driver forwards unchanged. The caller owns row framing, escaping and the binary header/trailer, so a payload produced by export can be imported verbatim; a non-payload or multi-argument call aborts the stream with `CopyFail`. An explicit `FORMAT` is the switch, which keeps row-framed `CopyIn` unchanged and keeps its binary rejection.
 

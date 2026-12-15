@@ -59,8 +59,12 @@ func (c *conn) dispatchNotice(payload []byte) error {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			// A panicking handler leaves the reader mid-response, so the
-			// connection cannot be reused; the panic still reaches the caller.
-			c.retire()
+			// connection cannot be reused. A background reader records the
+			// failure through its owner; a synchronous caller still receives
+			// the panic after retirement.
+			if !c.backgroundReader.Load() {
+				c.retire()
+			}
 			panic(recovered)
 		}
 	}()

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cocosip/go-kingbase/internal/wire"
 )
@@ -27,7 +28,7 @@ var (
 	errCopyOutsideTx       = errors.New("kingbase: COPY FROM STDIN is only supported inside a transaction")
 	errCopyTypedFormat     = errors.New("kingbase: typed binary COPY was answered with a text COPY response")
 	errCopyBinaryFormat    = errors.New("kingbase: row-framed CopyIn does not accept a binary COPY; use CopyInRawBinary and send the payload yourself")
-	errCopyOutNotSupported = errors.New("kingbase: COPY TO is not supported")
+	errCopyOutNotSupported = errors.New("kingbase: unexpected COPY TO response for a COPY FROM statement")
 	errCopyNoCompletion    = errors.New("kingbase: COPY response ended without a completion tag")
 	// errCopyThroughExec reports a COPY statement sent through Query/Exec,
 	// where the driver has no copy stream to hand the server's data to.
@@ -47,6 +48,9 @@ var (
 	// errCopyToFile reports a server-side COPY ... TO a file or program, which
 	// returns no payload for the client to read.
 	errCopyToFile = errors.New("kingbase: server-side COPY ... TO a file or program is not supported; use COPY ... TO STDOUT and read the chunks through Query")
+	// errCopyMultiStatement reports a COPY that shares a simple-query batch with
+	// another statement, which the driver cannot stream safely either way.
+	errCopyMultiStatement = errors.New("kingbase: COPY cannot be combined with other statements in one query")
 	// errCopyInBroken reports a row Exec on a COPY stream that already failed.
 	// The connection is retired and part of the import may have reached the
 	// server, so it is a definite uncertainty rather than a retry-safe signal.
@@ -125,6 +129,66 @@ func isCopyStatement(query string) bool {
 		return false
 	}
 	return len(query) == 4 || !isIdentifierByte(query[4])
+}
+
+// rejectMultiStatementCopy rejects any batch in which COPY shares the request
+// with another statement. The check is lexical, so it fails before bytes reach
+// the server and before an earlier statement can execute.
+func rejectMultiStatementCopy(query string, profile modeProfile) error {
+	statements, err := splitStatementText(query, profile)
+	if err != nil {
+		return fmt.Errorf("kingbase: %w", err)
+	}
+	nonEmpty, copies := 0, 0
+	for _, statement := range statements {
+		tokens, err := tokenizeSQL(statement)
+		if err != nil {
+			return fmt.Errorf("kingbase: %w", err)
+		}
+		if len(tokens) == 0 {
+			continue
+		}
+		nonEmpty++
+		if tokens[0].kind == sqlTokenWord && strings.EqualFold(tokens[0].text, "copy") {
+			copies++
+		}
+	}
+	if copies > 0 && nonEmpty > 1 {
+		return errCopyMultiStatement
+	}
+	return nil
+}
+
+// splitStatementText splits on top-level semicolons while respecting the mode's
+// quoted literals, identifiers, comments and dollar quotes.
+func splitStatementText(query string, profile modeProfile) ([]string, error) {
+	var statements []string
+	start, depth := 0, 0
+	for i := 0; i < len(query); {
+		end, ok, err := literalSpan(profile, query, i)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			i = end
+			continue
+		}
+		switch query[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case ';':
+			if depth == 0 {
+				statements = append(statements, query[start:i])
+				start = i + 1
+			}
+		}
+		i++
+	}
+	return append(statements, query[start:]), nil
 }
 
 // isCopyOutStatement reports whether the statement streams server data to the
@@ -339,31 +403,23 @@ func copyFormatOption(query string) (copyFormat, bool, error) {
 	if !ok {
 		return copyFormatText, false, nil
 	}
+	clause := copyOptionClause(query, start)
 	pendingFormat := false
-	for i := start; i < len(query); {
-		c := query[i]
+	for i := 0; i < len(clause); {
+		c := clause[i]
 		switch {
-		case c == '-' && i+1 < len(query) && query[i+1] == '-':
-			if end := strings.IndexByte(query[i:], '\n'); end >= 0 {
+		case c == '-' && i+1 < len(clause) && clause[i+1] == '-':
+			if end := strings.IndexByte(clause[i:], '\n'); end >= 0 {
 				i += end + 1
 			} else {
-				i = len(query)
+				i = len(clause)
 			}
-		case c == '/' && i+1 < len(query) && query[i+1] == '*':
-			i = skipBlockComment(query, i)
-		case c == '\'' || c == '"' || (c == 'E' || c == 'e') && i+1 < len(query) && query[i+1] == '\'':
-			open := i
-			backslashEscapes := false
-			if c == 'E' || c == 'e' {
-				open = i + 1
-				backslashEscapes = true
-			}
-			end := skipQuoted(query, open, backslashEscapes)
-			value := query[open+1 : max(open+1, end-1)]
-			if c == '"' {
-				// FORMAT also accepts a quoted identifier, which is how a
-				// reserved word would be spelled.
-				value = strings.ReplaceAll(value, `""`, `"`)
+		case c == '/' && i+1 < len(clause) && clause[i+1] == '*':
+			i = skipBlockComment(clause, i)
+		case c == '\'' || c == '"' || (c == 'E' || c == 'e') && i+1 < len(clause) && clause[i+1] == '\'':
+			value, end, err := copyOptionValue(clause, i)
+			if err != nil {
+				return copyFormatText, false, err
 			}
 			if pendingFormat {
 				format, err := parseCopyFormat(value)
@@ -371,14 +427,14 @@ func copyFormatOption(query string) (copyFormat, bool, error) {
 			}
 			i = end
 		case c == '$':
-			if end, ok := dollarQuoteAt(query, i); ok {
+			if end, ok := dollarQuoteAt(clause, i); ok {
 				i = end
 			} else {
 				i++
 			}
 		case isIdentifierStart(c):
-			end := identifierEnd(query, i)
-			word := strings.ToLower(query[i:end])
+			end := identifierEnd(clause, i)
+			word := strings.ToLower(clause[i:end])
 			i = end
 			if pendingFormat {
 				format, err := parseCopyFormat(word)
@@ -509,8 +565,8 @@ func copyTextFramingOption(query string) (copyTextFraming, error) {
 		return framing, nil
 	}
 	var err error
-	walkCopyOptions(query[start:], func(option, value string) bool {
-		if option == "" || value == "" {
+	walkCopyOptions(copyOptionClause(query, start), func(option, value string) bool {
+		if option == "" {
 			return true
 		}
 		if applyErr := framing.apply(option, value); applyErr != nil {
@@ -519,7 +575,29 @@ func copyTextFramingOption(query string) (copyTextFraming, error) {
 		}
 		return true
 	})
+	if err != nil {
+		return framing, err
+	}
+	if err := framing.validate(); err != nil {
+		return framing, err
+	}
 	return framing, err
+}
+
+// copyOptionClause returns the option text after STDIN, stopping before a
+// top-level WHERE predicate so predicate words cannot be read as COPY options.
+func copyOptionClause(query string, start int) string {
+	if start >= len(query) {
+		return ""
+	}
+	clause := query[start:]
+	end := len(clause)
+	walkSQLWords(clause, func(word string, wordEnd int) {
+		if word == "where" && end == len(clause) {
+			end = wordEnd - len(word)
+		}
+	})
+	return clause[:end]
 }
 
 // walkCopyOptions calls visit for each `NAME value` pair in an option clause.
@@ -686,16 +764,42 @@ func copyOptionValue(clause string, i int) (string, int, error) {
 		open = i + 1
 		backslashEscapes = true
 	}
-	end := skipQuoted(clause, open, backslashEscapes)
+	end, _, err := skipQuotedChecked(clause, open, backslashEscapes, "COPY option value")
+	if err != nil {
+		return "", end, err
+	}
 	value := clause[open+1 : max(open+1, end-1)]
 	if backslashEscapes {
 		unescaped, err := unescapeCopyOption(value)
-		return unescaped, end, err
+		if err != nil {
+			return "", end, err
+		}
+		value = unescaped
 	}
 	if clause[i] == '"' {
 		value = strings.ReplaceAll(value, `""`, `"`)
+	} else {
+		// A SQL string literal quotes an embedded quote by doubling it, in
+		// both the standard and the E'' spelling.
+		value = strings.ReplaceAll(value, "''", "'")
 	}
 	return value, end, nil
+}
+
+// validate rejects a NULL marker the driver could not write literally into the
+// statement's framing: an empty marker, a line break or the delimiter itself
+// would change where the server ends a field or row.
+func (f copyTextFraming) validate() error {
+	if f.null == "" {
+		return errors.New("kingbase: COPY NULL option has an empty value")
+	}
+	if strings.ContainsAny(f.null, "\n\r") {
+		return fmt.Errorf("kingbase: COPY NULL marker %s cannot contain a line break", boundedValue(f.null))
+	}
+	if strings.IndexByte(f.null, f.delimiter) >= 0 {
+		return fmt.Errorf("kingbase: COPY NULL marker %s cannot contain the delimiter", boundedValue(f.null))
+	}
+	return nil
 }
 
 // apply records one framing option value.
@@ -770,11 +874,68 @@ func unescapeCopyOption(value string) (string, error) {
 			out.WriteByte('\b')
 		case 'f':
 			out.WriteByte('\f')
+		case 'v':
+			out.WriteByte('\v')
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			number := int(value[i] - '0')
+			for digits := 1; digits < 3 && i+1 < len(value) && isOctalByte(value[i+1]); digits++ {
+				i++
+				number = number*8 + int(value[i]-'0')
+			}
+			out.WriteByte(byte(number))
+		case 'x':
+			number, digits := 0, 0
+			for digits < 2 && i+1 < len(value) {
+				digit, ok := copyHexValue(value[i+1])
+				if !ok {
+					break
+				}
+				i++
+				number = number*16 + int(digit)
+				digits++
+			}
+			if digits == 0 {
+				return "", errors.New("invalid hexadecimal escape in a COPY option value")
+			}
+			out.WriteByte(byte(number))
+		case 'u', 'U':
+			width := 4
+			if value[i] == 'U' {
+				width = 8
+			}
+			var runeValue rune
+			for digits := 0; digits < width; digits++ {
+				if i+1 >= len(value) {
+					return "", errors.New("short unicode escape in a COPY option value")
+				}
+				digit, ok := copyHexValue(value[i+1])
+				if !ok {
+					return "", errors.New("invalid unicode escape in a COPY option value")
+				}
+				i++
+				runeValue = runeValue*16 + rune(digit)
+			}
+			if !utf8.ValidRune(runeValue) {
+				return "", errors.New("invalid unicode code point in a COPY option value")
+			}
+			out.WriteRune(runeValue)
 		default:
 			out.WriteByte(value[i])
 		}
 	}
 	return out.String(), nil
+}
+
+func copyHexValue(char byte) (byte, bool) {
+	switch {
+	case char >= '0' && char <= '9':
+		return char - '0', true
+	case char >= 'a' && char <= 'f':
+		return char - 'a' + 10, true
+	case char >= 'A' && char <= 'F':
+		return char - 'A' + 10, true
+	}
+	return 0, false
 }
 
 // copyOutRows streams the payload of one COPY TO STDOUT response. Chunk
@@ -1122,7 +1283,6 @@ type copyIn struct {
 	mu       sync.Mutex
 	err      error
 	bad      bool
-	aborting bool
 	affected int64
 	status   byte
 	applied  bool
@@ -1348,7 +1508,7 @@ func (ci *copyIn) finish() (driver.Result, error) {
 		// The server already ended the stream (it hit an error or decided the
 		// COPY was complete). Writing buffered CopyData or another CopyDone
 		// would be a protocol violation, so report its result instead.
-		return nil, ci.complete()
+		return driver.RowsAffected(ci.rowsAffected()), ci.complete()
 	}
 	ci.closed = true
 	if ci.typed {
@@ -1376,9 +1536,6 @@ func (ci *copyIn) finish() (driver.Result, error) {
 // row never becomes a partly imported table.
 func (ci *copyIn) abort(cause error) {
 	ci.setErr(cause)
-	ci.mu.Lock()
-	ci.aborting = true
-	ci.mu.Unlock()
 	if err := ci.conn.writer.WriteMessage(wire.MsgCopyFail, wire.EncodeCopyFail(cause.Error())); err != nil {
 		ci.markBad()
 	}
@@ -1425,7 +1582,7 @@ func (ci *copyIn) complete() error {
 		if statusErr := ci.conn.setTxStatus([]byte{status}); statusErr != nil {
 			ci.conn.retire()
 			if err == nil {
-				err = statusErr
+				err = uncertain(statusErr)
 			}
 		} else {
 			ci.conn.endCommand()
@@ -1451,6 +1608,14 @@ func (ci *copyIn) checkResult() error {
 func (ci *copyIn) readResult() {
 	defer ci.conn.clearActiveCopy(ci)
 	defer close(ci.done)
+	ci.conn.backgroundReader.Store(true)
+	defer ci.conn.backgroundReader.Store(false)
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			ci.setErr(uncertain(fmt.Errorf("kingbase: notice handler panicked: %v", recovered)))
+			ci.markBad()
+		}
+	}()
 	var firstErr error
 	var status byte
 	var completed bool
@@ -1463,7 +1628,7 @@ func (ci *copyIn) readResult() {
 		}
 		if handled, err := ci.conn.handleAsync(typ, payload); handled {
 			if err != nil {
-				ci.setErr(commandError(firstErr, err))
+				ci.setErr(commandError(firstErr, uncertain(err)))
 				ci.markBad()
 				return
 			}
@@ -1500,11 +1665,10 @@ func (ci *copyIn) readResult() {
 			switch {
 			case firstErr != nil:
 				ci.setErr(firstErr)
-				if !ci.clientAborted() {
-					// CopyData may have been buffered while the server rejected
-					// the stream; retire instead of racing the next command.
-					ci.markBad()
-				}
+				// The server has ended copy-in mode and issued ReadyForQuery;
+				// late CopyData/CopyDone messages are dropped by the protocol.
+				// Keep the synchronized connection so the caller can apply its
+				// own transaction decision (architecture §10.3).
 			case !completed:
 				ci.setErr(uncertain(errCopyNoCompletion))
 				ci.markBad()
@@ -1606,12 +1770,6 @@ func (ci *copyIn) badConn() bool {
 	ci.mu.Lock()
 	defer ci.mu.Unlock()
 	return ci.bad
-}
-
-func (ci *copyIn) clientAborted() bool {
-	ci.mu.Lock()
-	defer ci.mu.Unlock()
-	return ci.aborting
 }
 
 func (ci *copyIn) rowsAffected() int64 {

@@ -308,12 +308,34 @@ func TestConnectRequiresDateStyleReport(t *testing.T) {
 		if _, err := peer.ReadStartup(); err != nil {
 			return
 		}
-		_ = peer.StartupOKExact([][2]string{{startupEncoding, encodingUTF8}})
+		_ = peer.StartupOKExact([][2]string{
+			{startupEncoding, encodingUTF8},
+			{stringLiteralParameter, "on"},
+		})
 	})
 
 	_, err := connectPeer(t, srv, "")
 	if err == nil || !strings.Contains(err.Error(), "did not report DateStyle") {
 		t.Fatalf("error = %v, want the missing DateStyle error", err)
+	}
+}
+
+// TestConnectRequiresStandardStringLiteralsReport proves the literal lexing
+// mode is verified rather than assumed when the server omits its report.
+func TestConnectRequiresStandardStringLiteralsReport(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if _, err := peer.ReadStartup(); err != nil {
+			return
+		}
+		_ = peer.StartupOKExact([][2]string{
+			{startupEncoding, encodingUTF8},
+			{dateStyleParameter, "ISO"},
+		})
+	})
+
+	_, err := connectPeer(t, srv, "")
+	if err == nil || !strings.Contains(err.Error(), "did not report standard_conforming_strings") {
+		t.Fatalf("error = %v, want the missing standard_conforming_strings error", err)
 	}
 }
 
@@ -482,6 +504,7 @@ func TestConnectRejectsNonIdleStartup(t *testing.T) {
 		_ = peer.WriteMessage(wire.MsgAuthentication, wire.EncodeAuthenticationOk())
 		_ = peer.WriteMessage(wire.MsgParameterStatus, wire.EncodeParameterStatus(startupEncoding, encodingUTF8))
 		_ = peer.WriteMessage(wire.MsgParameterStatus, wire.EncodeParameterStatus(dateStyleParameter, "ISO"))
+		_ = peer.WriteMessage(wire.MsgParameterStatus, wire.EncodeParameterStatus(stringLiteralParameter, "on"))
 		_ = peer.ReadyForQuery(wire.StatusInTransaction)
 	})
 
@@ -634,6 +657,32 @@ func TestConnectSCRAM(t *testing.T) {
 	_ = physical.Close()
 }
 
+// TestConnectSCRAMAppliesSASLprep proves a mapped password is prepared on both
+// sides end to end: the soft hyphen is removed before the proof is computed.
+func TestConnectSCRAMAppliesSASLprep(t *testing.T) {
+	const mappedPassword = "pa\u00adss"
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if _, err := peer.ReadStartup(); err != nil {
+			return
+		}
+		if _, err := peer.AuthenticateSCRAM(mappedPassword, testpeer.SCRAMOptions{}); err != nil {
+			peer.Errorf("AuthenticateSCRAM: %v", err)
+			return
+		}
+		if err := peer.StartupOK(nil); err != nil {
+			peer.Errorf("StartupOK: %v", err)
+			return
+		}
+		waitTerminate(peer)
+	})
+
+	physical, err := connectPeer(t, srv, "password="+mappedPassword)
+	if err != nil {
+		t.Fatalf("Connect with a SASLprep-mapped password: %v", err)
+	}
+	_ = physical.Close()
+}
+
 func TestConnectSCRAMWrongPassword(t *testing.T) {
 	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
 		if _, err := peer.ReadStartup(); err != nil {
@@ -692,6 +741,23 @@ func TestConnectSCRAMRejectsUnsupportedMechanism(t *testing.T) {
 	_, err := connectPeer(t, srv, "password="+testPassword)
 	if err == nil || !strings.Contains(err.Error(), "SCRAM-SHA-256") {
 		t.Fatalf("error = %v, want unsupported mechanism error", err)
+	}
+}
+
+// TestConnectSCRAMBoundsOfferedMechanismDiagnostic proves an untrusted
+// mechanism name is not echoed unbounded or with raw control bytes.
+func TestConnectSCRAMBoundsOfferedMechanismDiagnostic(t *testing.T) {
+	physical := &conn{}
+	offered := "bad\n" + strings.Repeat("x", 4096)
+	err := physical.authenticateSCRAM([]string{offered})
+	if err == nil {
+		t.Fatal("authenticateSCRAM accepted an unsupported mechanism")
+	}
+	if strings.ContainsAny(err.Error(), "\n\r") {
+		t.Error("the mechanism error contains raw line control characters")
+	}
+	if len(err.Error()) > 1024 {
+		t.Errorf("the mechanism error is %d bytes, want a bounded diagnostic", len(err.Error()))
 	}
 }
 

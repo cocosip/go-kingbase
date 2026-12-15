@@ -190,11 +190,12 @@ func TestLiveNoticeHandler(t *testing.T) {
 	}
 	mu.Lock()
 	captured := len(notices)
+	snapshot := append([]kingbase.Notice(nil), notices...)
 	mu.Unlock()
 	if captured == 0 {
 		t.Fatal("no notice reached Config.NoticeHandler")
 	}
-	for _, notice := range notices {
+	for _, notice := range snapshot {
 		if notice.Severity == "" || notice.Code == "" || notice.Message == "" {
 			t.Fatalf("notice with incomplete fields: %+v", notice)
 		}

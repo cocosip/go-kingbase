@@ -59,7 +59,7 @@ func timetzBinaryValue(data []byte) (string, bool) {
 		return "", false
 	}
 	zone := int32(binary.BigEndian.Uint32(data[8:]))
-	if zone > maxTimeZoneSeconds || zone < -maxTimeZoneSeconds {
+	if zone >= maxTimeZoneSeconds || zone <= -maxTimeZoneSeconds {
 		return "", false
 	}
 	offset := -int64(zone)

@@ -181,6 +181,11 @@ func writeArrayLevel[T any](builder *strings.Builder, dimensions []ArrayDimensio
 // arrayElementText renders one element as the text an array literal carries.
 // NULL is reported separately so it is written unquoted.
 func arrayElementText(value any) (string, bool, error) {
+	if _, isValuer := value.(driver.Valuer); !isValuer {
+		if unsigned := reflect.ValueOf(value); unsigned.IsValid() && unsigned.Kind() == reflect.Uint64 {
+			return strconv.FormatUint(unsigned.Uint(), 10), false, nil
+		}
+	}
 	standard, err := driver.DefaultParameterConverter.ConvertValue(value)
 	if err != nil {
 		return "", false, fmt.Errorf("kingbase: array element: %w", err)
@@ -773,7 +778,7 @@ func parseArrayBool(text string) (bool, error) {
 // UTC wall clock, which shifted every element by the session's own offset.
 func parseArrayTime(text string) (time.Time, error) {
 	for _, layout := range arrayTimeLayouts {
-		if moment, err := time.Parse(layout, text); err == nil {
+		if moment, err := time.Parse(layout, text); err == nil && validTemporalYear(moment.UTC()) {
 			return moment, nil
 		}
 	}

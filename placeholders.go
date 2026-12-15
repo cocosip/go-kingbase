@@ -109,10 +109,15 @@ func planPlaceholders(profile modeProfile, query string) (placeholderPlan, error
 	sawQuestion := false
 	sawExplicit := false
 	sawNative := false
+	explicitSeen := make(map[int]bool, 4)
 	named := namedPlaceholders{names: map[string]int{}}
 	collector := targetCollector{}
 	for i := 0; i < len(query); {
-		if end, ok := literalSpan(profile, query, i); ok {
+		end, ok, err := literalSpan(profile, query, i)
+		if err != nil {
+			return placeholderPlan{}, err
+		}
+		if ok {
 			out.WriteString(query[i:end])
 			i = end
 			continue
@@ -137,6 +142,7 @@ func planPlaceholders(profile modeProfile, query string) (placeholderPlan, error
 				return placeholderPlan{}, errMixedPlaceholders
 			}
 			sawExplicit = true
+			explicitSeen[index] = true
 			if index > explicitMax {
 				explicitMax = index
 			}
@@ -225,6 +231,11 @@ func planPlaceholders(profile modeProfile, query string) (placeholderPlan, error
 	case sawQuestion:
 		plan.args = next
 	case sawExplicit:
+		for index := 1; index <= explicitMax; index++ {
+			if !explicitSeen[index] {
+				return placeholderPlan{}, fmt.Errorf("kingbase: missing placeholder $%d", index)
+			}
+		}
 		plan.args = explicitMax
 	case len(named.names) != 0:
 		plan.args = len(named.names)
@@ -310,55 +321,56 @@ func (c *conn) rewriteParameters(query string) (placeholderPlan, error) {
 }
 
 // literalSpan returns the end of a quoted literal or identifier, a
-// dollar-quoted body or a comment starting at i, and whether i starts one. An
-// explicit $n placeholder is not a literal span.
-func literalSpan(profile modeProfile, query string, i int) (int, bool) {
+// dollar-quoted body or a comment starting at i, whether i starts one, and an
+// error when the lexeme never terminates. An explicit $n placeholder is not a
+// literal span.
+func literalSpan(profile modeProfile, query string, i int) (int, bool, error) {
 	switch query[i] {
 	case '\'':
-		return skipQuoted(query, i, false), true
+		return skipQuotedChecked(query, i, false, "string literal")
 	case '-':
 		if i+1 < len(query) && query[i+1] == '-' {
 			// A line comment ends at a newline or a carriage return, as the
 			// server's lexer does; stopping only at '\n' would treat the rest
 			// of a CR-terminated statement as comment text.
 			if end := strings.IndexAny(query[i:], "\n\r"); end >= 0 {
-				return i + end, true
+				return i + end, true, nil
 			}
-			return len(query), true
+			return len(query), true, nil
 		}
 	case '/':
 		if i+1 < len(query) && query[i+1] == '*' {
-			return skipBlockComment(query, i), true
+			return skipBlockCommentChecked(query, i)
 		}
 	case 'E', 'e':
 		if i+1 < len(query) && query[i+1] == '\'' && !identifierByteBefore(query, i) {
-			return skipQuoted(query, i+1, true), true
+			return skipQuotedChecked(query, i+1, true, "string literal")
 		}
 	case '$':
 		if i+1 >= len(query) || !isASCIIDigit(query[i+1]) {
-			if end, ok := dollarQuoteAt(query, i); ok {
-				return end, true
+			if end, ok, err := dollarQuoteChecked(query, i); ok {
+				return end, true, err
 			}
 		}
 	case '`':
 		if profile.quotesIdentifier('`') {
-			return skipQuoted(query, i, false), true
+			return skipQuotedChecked(query, i, false, "quoted identifier")
 		}
 	case '[':
 		if profile.bracketQuotes {
-			return skipBracket(query, i), true
+			return skipBracketChecked(query, i)
 		}
 	default:
 		if profile.quotesIdentifier(query[i]) {
-			return skipQuoted(query, i, false), true
+			return skipQuotedChecked(query, i, false, "quoted identifier")
 		}
 	}
-	return 0, false
+	return 0, false, nil
 }
 
-// skipBracket returns the end of a SQLServer [identifier] starting at open; a
-// doubled ]] is an escaped closing bracket.
-func skipBracket(query string, open int) int {
+// skipBracketChecked returns the end of a SQLServer [identifier] starting at
+// open; a doubled ]] is an escaped closing bracket.
+func skipBracketChecked(query string, open int) (int, bool, error) {
 	for i := open + 1; i < len(query); i++ {
 		if query[i] != ']' {
 			continue
@@ -367,16 +379,23 @@ func skipBracket(query string, open int) int {
 			i++
 			continue
 		}
-		return i + 1
+		return i + 1, true, nil
 	}
-	return len(query)
+	return 0, false, fmt.Errorf("kingbase: unterminated quoted identifier")
 }
 
 // skipQuoted returns the end of a quoted literal or identifier starting at the
 // opening quote. In a plain string only a doubled quote escapes; an E-string
-// additionally honors backslash escapes. An unterminated quote runs to the end
-// and is left for the server to reject.
+// additionally honors backslash escapes. An unterminated quote runs to the end;
+// the placeholder planner uses the checked form to reject it before sending.
 func skipQuoted(query string, open int, backslashEscapes bool) int {
+	end, _, _ := skipQuotedChecked(query, open, backslashEscapes, "quoted literal")
+	return end
+}
+
+// skipQuotedChecked consumes a quoted literal or identifier and reports an
+// unterminated quote instead of treating the rest of the statement as its body.
+func skipQuotedChecked(query string, open int, backslashEscapes bool, kind string) (int, bool, error) {
 	quote := query[open]
 	for i := open + 1; i < len(query); i++ {
 		switch query[i] {
@@ -389,14 +408,21 @@ func skipQuoted(query string, open int, backslashEscapes bool) int {
 				i++
 				continue
 			}
-			return i + 1
+			return i + 1, true, nil
 		}
 	}
-	return len(query)
+	return len(query), false, fmt.Errorf("kingbase: unterminated %s", kind)
 }
 
 // skipBlockComment consumes a (nestable) block comment.
 func skipBlockComment(query string, open int) int {
+	end, _, _ := skipBlockCommentChecked(query, open)
+	return end
+}
+
+// skipBlockCommentChecked consumes a (nestable) block comment and reports an
+// unterminated comment instead of running to the end of the statement.
+func skipBlockCommentChecked(query string, open int) (int, bool, error) {
 	depth := 0
 	for i := open; i < len(query); i++ {
 		if i+1 < len(query) && query[i] == '/' && query[i+1] == '*' {
@@ -408,17 +434,24 @@ func skipBlockComment(query string, open int) int {
 			depth--
 			i++
 			if depth == 0 {
-				return i + 1
+				return i + 1, true, nil
 			}
 		}
 	}
-	return len(query)
+	return len(query), false, fmt.Errorf("kingbase: unterminated block comment")
 }
 
 // dollarQuoteAt recognizes a dollar-quoted body start at i and returns the
 // index just past the closing delimiter plus whether it matched. A tag is
 // letters, digits and underscores only; '$' terminates it.
 func dollarQuoteAt(query string, i int) (end int, ok bool) {
+	end, ok, _ = dollarQuoteChecked(query, i)
+	return end, ok
+}
+
+// dollarQuoteChecked recognizes a dollar-quoted body and reports an
+// unterminated body instead of silently consuming the rest of the statement.
+func dollarQuoteChecked(query string, i int) (end int, ok bool, err error) {
 	j := i + 1
 	if j < len(query) && isIdentifierStart(query[j]) {
 		j++
@@ -427,14 +460,14 @@ func dollarQuoteAt(query string, i int) (end int, ok bool) {
 		}
 	}
 	if j >= len(query) || query[j] != '$' {
-		return 0, false
+		return 0, false, nil
 	}
 	tag := query[i : j+1]
 	closing := strings.Index(query[j+1:], tag)
 	if closing < 0 {
-		return len(query), true
+		return len(query), true, fmt.Errorf("kingbase: unterminated dollar-quoted string")
 	}
-	return j + 1 + closing + len(tag), true
+	return j + 1 + closing + len(tag), true, nil
 }
 
 // castTarget reads an immediately following qualified `::schema.type` cast.

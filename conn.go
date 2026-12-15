@@ -71,9 +71,18 @@ type conn struct {
 	// inNotice counts running notice handlers on the protocol reader; the
 	// counter is atomic because COPY completes on a separate goroutine.
 	inNotice atomic.Int32
+	// backgroundReader marks a reader owned by a goroutine other than the
+	// command caller (COPY completion or a Listener), so a notice handler panic
+	// records its failure there instead of mutating connection state up to a
+	// concurrent owner and crashing the process.
+	backgroundReader atomic.Bool
 	// sessionDirty records that a command may have changed session state the
 	// next checkout must reset before the connection reaches another user.
 	sessionDirty atomic.Bool
+	// stmtEpoch advances when a statement can remove the server-side prepared
+	// statements; stmt handles from an older epoch return driver.ErrBadConn
+	// before sending, so database/sql can re-prepare them on a fresh connection.
+	stmtEpoch atomic.Uint64
 	// noticeDropped records a notification consumed by a command's response:
 	// only a Listener can deliver one, and only after it owns the wire.
 	noticeDropped atomic.Bool
@@ -261,7 +270,11 @@ func (c *conn) handleAuthentication(payload []byte) error {
 // SCRAM-SHA-256 mechanism is accepted.
 func (c *conn) authenticateSCRAM(mechanisms []string) error {
 	if !slices.Contains(mechanisms, auth.SCRAMMechanism) {
-		return fmt.Errorf("kingbase: server offered SASL mechanisms %v, want %s", mechanisms, auth.SCRAMMechanism)
+		offered := make([]string, len(mechanisms))
+		for i, mechanism := range mechanisms {
+			offered[i] = boundedValue(mechanism)
+		}
+		return fmt.Errorf("kingbase: server offered SASL mechanisms %v, want %s", offered, auth.SCRAMMechanism)
 	}
 	client, err := auth.NewSCRAMClient(c.cfg.User, c.cfg.Password)
 	if err != nil {
@@ -402,6 +415,17 @@ func checkStringLiteralMode(value string) error {
 // query returns text through the simple protocol.
 const dateStyleParameter = "DateStyle"
 
+// intervalStyleParameter selects the server's interval text spelling. The
+// binary interval layout has no style field, so the prepared path requests
+// binary results only when the server reports the postgres style; otherwise it
+// asks for text, keeping direct and prepared values identical.
+const intervalStyleParameter = "IntervalStyle"
+
+func (c *conn) intervalBinaryVerified() bool {
+	style, ok := c.parameter(intervalStyleParameter)
+	return ok && strings.EqualFold(strings.TrimSpace(style), "postgres")
+}
+
 // checkDateStyle accepts only the ISO date style.
 func checkDateStyle(value string) error {
 	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(value)), "ISO") {
@@ -424,10 +448,12 @@ func (c *conn) validateStartup() error {
 	if !isUTF8(encoding) {
 		return fmt.Errorf("kingbase: server client_encoding %s is not supported (only UTF8)", boundedValue(encoding))
 	}
-	if literalMode, ok := c.parameter(stringLiteralParameter); ok {
-		if err := checkStringLiteralMode(literalMode); err != nil {
-			return err
-		}
+	literalMode, ok := c.parameter(stringLiteralParameter)
+	if !ok {
+		return fmt.Errorf("kingbase: server did not report %s; cannot verify SQL literal parsing", stringLiteralParameter)
+	}
+	if err := checkStringLiteralMode(literalMode); err != nil {
+		return err
 	}
 	dateStyle, ok := c.parameter(dateStyleParameter)
 	if !ok {

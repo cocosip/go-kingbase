@@ -152,6 +152,7 @@ func TestDecodeCopyInResponseMalformed(t *testing.T) {
 		{"missing count", []byte{0}},
 		{"negative count", []byte{0, 0xff, 0xff}},
 		{"truncated column format", []byte{0, 0, 1}},
+		{"invalid column format", EncodeCopyInResponse(0, []int16{2})},
 		{"trailing bytes", []byte{0, 0, 0, 0}},
 	}
 	for _, tc := range cases {
@@ -302,6 +303,7 @@ func TestDecodeDescribeAndExecuteMalformed(t *testing.T) {
 	}{
 		{"describe empty", nil},
 		{"describe kind only", []byte{'S'}},
+		{"describe unknown kind", EncodeDescribe('X', "s1")},
 		{"describe trailing bytes", wireJoin(EncodeDescribe('S', "s1"), []byte("x"))},
 	}
 	for _, tc := range describe {
@@ -317,6 +319,7 @@ func TestDecodeDescribeAndExecuteMalformed(t *testing.T) {
 	}{
 		{"execute empty", nil},
 		{"execute missing max rows", AppendString(nil, "p1")},
+		{"execute negative max rows", EncodeExecute("p1", -1)},
 		{"execute trailing bytes", wireJoin(EncodeExecute("p1", 10), []byte("x"))},
 	}
 	for _, tc := range execute {
@@ -389,7 +392,7 @@ func TestDecodeCloseRoundTrip(t *testing.T) {
 	if err != nil || kind != 'P' || name != "portal" {
 		t.Fatalf("DecodeClose = %q/%q, %v", kind, name, err)
 	}
-	for _, payload := range [][]byte{nil, []byte{'S'}, []byte("S\x00x")} {
+	for _, payload := range [][]byte{nil, []byte{'S'}, EncodeClose('X', "portal"), []byte("S\x00x")} {
 		if _, _, err := DecodeClose(payload); err == nil {
 			t.Errorf("DecodeClose accepted %x", payload)
 		}

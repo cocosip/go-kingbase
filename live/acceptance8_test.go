@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -51,9 +52,37 @@ func TestLiveCatalogChangedOID(t *testing.T) {
 		defer cleanupCancel()
 		_, _ = admin.ExecContext(cleanupCtx, `DROP TYPE IF EXISTS `+quoted)
 	})
-	var value string
-	if err := admin.QueryRowContext(ctx, `SELECT 'a'::`+quoted).Scan(&value); err != nil {
-		t.Fatalf("first type value: %v", err)
+
+	// This pinned connection loads the catalog while the original OID exists.
+	_, oldConn, _ := liveDB(t)
+	read := func(conn *sql.Conn, query string) (value string, typeName string, scanType reflect.Type) {
+		t.Helper()
+		rows, err := conn.QueryContext(ctx, query)
+		if err != nil {
+			t.Fatalf("query %s: %v", query, err)
+		}
+		defer func() { _ = rows.Close() }()
+		columns, err := rows.ColumnTypes()
+		if err != nil {
+			t.Fatalf("ColumnTypes for %s: %v", query, err)
+		}
+		if len(columns) != 1 {
+			t.Fatalf("columns for %s = %d, want 1", query, len(columns))
+		}
+		if !rows.Next() {
+			t.Fatalf("no row for %s: %v", query, rows.Err())
+		}
+		if err := rows.Scan(&value); err != nil {
+			t.Fatalf("Scan for %s: %v", query, err)
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatalf("Close for %s: %v", query, err)
+		}
+		return value, columns[0].DatabaseTypeName(), columns[0].ScanType()
+	}
+	value, name, scanType := read(oldConn, `SELECT 'a'::`+quoted)
+	if value != "a" || !strings.EqualFold(name, typeName) || scanType != reflect.TypeOf("") {
+		t.Fatalf("initial snapshot = %q/%q/%v, want a/%s/string", value, name, scanType, typeName)
 	}
 	if _, err := admin.ExecContext(ctx, `DROP TYPE `+quoted); err != nil {
 		t.Fatalf("DROP TYPE: %v", err)
@@ -61,21 +90,17 @@ func TestLiveCatalogChangedOID(t *testing.T) {
 	if _, err := admin.ExecContext(ctx, `CREATE TYPE `+quoted+` AS ENUM ('a', 'b')`); err != nil {
 		t.Fatalf("recreate TYPE: %v", err)
 	}
-	secondDB, err := sql.Open("kingbase", os.Getenv("KINGBASE_TEST_DSN"))
-	if err != nil {
-		t.Fatalf("second Open: %v", err)
+	// The old connection's catalog still maps the old OID, so the recreated
+	// type's new OID is unknown there and must stay unnamed/opaque.
+	value, name, scanType = read(oldConn, `SELECT 'b'::`+quoted)
+	if value != "b" || name != "" || scanType != reflect.TypeOf("") {
+		t.Fatalf("stale snapshot = %q/%q/%v, want b/empty/string", value, name, scanType)
 	}
-	defer func() { _ = secondDB.Close() }()
-	second, err := secondDB.Conn(ctx)
-	if err != nil {
-		t.Fatalf("second Conn: %v", err)
-	}
-	defer func() { _ = second.Close() }()
-	if err := second.QueryRowContext(ctx, `SELECT 'b'::`+quoted).Scan(&value); err != nil {
-		t.Fatalf("changed-OID value on a fresh catalog: %v", err)
-	}
-	if value != "b" {
-		t.Errorf("changed-OID value = %q", value)
+	// A fresh physical connection captures the new OID and resolves its name.
+	_, fresh, _ := liveDB(t)
+	value, name, scanType = read(fresh, `SELECT 'b'::`+quoted)
+	if value != "b" || !strings.EqualFold(name, typeName) || scanType != reflect.TypeOf("") {
+		t.Fatalf("fresh snapshot = %q/%q/%v, want b/%s/string", value, name, scanType, typeName)
 	}
 }
 

@@ -23,6 +23,14 @@ type scriptedType struct {
 // scriptedSchema is the catalog schema every scripted row uses.
 const scriptedSchema = "pg_catalog"
 
+// catalogQueryText mirrors the driver's qualified catalog query. Auto answers
+// only that exact statement, so a user query that merely mentions the catalog
+// tables (in a comment, literal or extra predicate) still reaches the script.
+const catalogQueryText = `SELECT t.oid, n.nspname, t.typname, t.typtype, t.typlen,
+       t.typbasetype, t.typelem, t.typrelid, t.typdelim
+FROM pg_catalog.pg_type AS t
+INNER JOIN pg_catalog.pg_namespace AS n ON n.oid = t.typnamespace`
+
 // scriptedTypes mirrors the PostgreSQL catalog identities the driver decodes
 // offline. OIDs are test data, not built into the driver.
 var scriptedTypes = []scriptedType{
@@ -114,7 +122,7 @@ func isCatalogQuery(payload []byte) bool {
 	if err != nil {
 		return false
 	}
-	return strings.Contains(sql, "pg_catalog.pg_type") && strings.Contains(sql, "pg_catalog.pg_namespace")
+	return strings.TrimSpace(sql) == catalogQueryText
 }
 
 func (c *Conn) serveCatalog() error {

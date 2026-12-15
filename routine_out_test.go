@@ -30,8 +30,9 @@ func TestOutArgumentInputAndAssignment(t *testing.T) {
 		t.Errorf("OUT input = %v, want nil", out.input)
 	}
 	for name, destination := range map[string]any{
-		"nil destination": (*int64)(nil),
-		"non-pointer":     int64(0),
+		"nil destination":    (*int64)(nil),
+		"non-pointer":        int64(0),
+		"unsupported struct": &struct{}{},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := newOutArgument(sql.Out{Dest: destination}); err == nil {
@@ -343,10 +344,11 @@ func TestAssignRoutineRowsBranches(t *testing.T) {
 	}
 
 	var assignErrDest struct{}
-	badOut, err := newOutArgument(sql.Out{Dest: &assignErrDest})
-	if err != nil {
-		t.Fatalf("newOutArgument: %v", err)
+	if _, err := newOutArgument(sql.Out{Dest: &assignErrDest}); err == nil ||
+		!strings.Contains(err.Error(), "not supported") {
+		t.Errorf("newOutArgument(struct Dest) error = %v, want an unsupported destination rejection", err)
 	}
+	badOut := outArgument{dest: reflect.ValueOf(&assignErrDest).Elem()}
 	if _, err := assignRoutineRows(
 		&routineCovRows{columns: []string{"a"}, rows: [][]driver.Value{{int64(1)}}},
 		[]outArgument{badOut}); err == nil || !strings.Contains(err.Error(), "assign sql.Out argument 1") {

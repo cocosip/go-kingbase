@@ -104,3 +104,26 @@ func TestCloseInterruptsSilentClient(t *testing.T) {
 		t.Fatal("Close blocked on a silent client")
 	}
 }
+
+// TestAutoRespondersMatchOnlyDriverQueries proves catalog and mode auto answers
+// do not swallow a user statement that merely mentions the catalog tables.
+func TestAutoRespondersMatchOnlyDriverQueries(t *testing.T) {
+	if !isCatalogQuery(wire.EncodeQuery(catalogQueryText)) {
+		t.Error("exact catalog query was not recognized")
+	}
+	for _, decoy := range []string{
+		"SELECT 1 /* pg_catalog.pg_type pg_catalog.pg_namespace */",
+		"SELECT 'pg_catalog.pg_type', 'pg_catalog.pg_namespace'",
+		catalogQueryText + " -- user suffix",
+	} {
+		if isCatalogQuery(wire.EncodeQuery(decoy)) {
+			t.Errorf("catalog auto responder swallowed %q", decoy)
+		}
+	}
+	if !isModeSettingsQuery(modeSettingsQueryText) {
+		t.Error("exact mode settings query was not recognized")
+	}
+	if isModeSettingsQuery("SELECT 1 /* pg_catalog.pg_settings */") {
+		t.Error("mode auto responder swallowed a decoy settings query")
+	}
+}

@@ -139,6 +139,34 @@ func TestListenerDeliversNotifications(t *testing.T) {
 	}
 }
 
+// TestListenerTerminalStateWakesAllWaiters proves every blocked Next caller
+// receives the session error instead of waiting for its own context.
+func TestListenerTerminalStateWakesAllWaiters(t *testing.T) {
+	listener := &Listener{wake: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	const waiters = 2
+	errs := make(chan error, waiters)
+	for i := 0; i < waiters; i++ {
+		go func() {
+			_, err := listener.Next(ctx)
+			errs <- err
+		}()
+	}
+	time.Sleep(50 * time.Millisecond)
+	listener.fail(errors.New("boom"))
+	for i := 0; i < waiters; i++ {
+		select {
+		case err := <-errs:
+			if err == nil || !strings.Contains(err.Error(), "boom") {
+				t.Errorf("Next error = %v, want the listener session error", err)
+			}
+		case <-ctx.Done():
+			t.Fatal("Next waiters were not woken by the terminal state")
+		}
+	}
+}
+
 func TestListenerQuotesChannels(t *testing.T) {
 	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
 		if !startupOK(peer) {

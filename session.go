@@ -58,21 +58,37 @@ func sessionStateChangingSQL(query string) bool {
 			if sessionStateStatementWords[word] {
 				return true
 			}
-			if word == "create" && index+1 < len(tokens) {
-				next := tokens[index+1]
-				if next.kind == sqlTokenWord {
-					kind := strings.ToLower(next.text)
-					if kind == "temp" || kind == "temporary" {
-						return true
-					}
-				}
+			if word == "create" && createTemporaryObject(tokens, index+1) {
+				return true
 			}
 		}
 		switch word {
-		case "set_config", "pg_advisory_lock", "pg_advisory_lock_shared":
+		case "set_config", "pg_advisory_lock", "pg_advisory_lock_shared",
+			"pg_try_advisory_lock", "pg_try_advisory_lock_shared":
 			return true
 		}
 		statementStart = false
+	}
+	return false
+}
+
+// createTemporaryObject reports whether the CREATE tokens that follow name a
+// temporary object, allowing the SQL-standard OR REPLACE, GLOBAL and LOCAL
+// modifiers before TEMP/TEMPORARY.
+func createTemporaryObject(tokens []sqlToken, index int) bool {
+	for ; index < len(tokens); index++ {
+		token := tokens[index]
+		if token.kind != sqlTokenWord {
+			return false
+		}
+		switch strings.ToLower(token.text) {
+		case "or", "replace", "global", "local":
+			continue
+		case "temp", "temporary":
+			return true
+		default:
+			return false
+		}
 	}
 	return false
 }
@@ -83,6 +99,52 @@ func (c *conn) markSessionStateStatement(query string) {
 	if sessionStateChangingSQL(query) {
 		c.sessionDirty.Store(true)
 	}
+	if sessionDropsPreparedStatements(query) {
+		c.stmtEpoch.Add(1)
+	}
+}
+
+// sessionDropsPreparedStatements reports DEALLOCATE ALL and DISCARD ALL, the
+// statements that destroy server-side prepared handles the driver caches.
+func sessionDropsPreparedStatements(query string) bool {
+	tokens, err := tokenizeSQL(query)
+	if err != nil {
+		return false
+	}
+	statementStart := true
+	for index, token := range tokens {
+		if token.kind == sqlTokenPunctuation {
+			statementStart = token.text == ";"
+			continue
+		}
+		if token.kind != sqlTokenWord {
+			statementStart = false
+			continue
+		}
+		if !statementStart {
+			continue
+		}
+		word := strings.ToLower(token.text)
+		switch word {
+		case "deallocate":
+			next := index + 1
+			if next < len(tokens) && tokens[next].kind == sqlTokenWord &&
+				strings.EqualFold(tokens[next].text, "prepare") {
+				next++
+			}
+			if next < len(tokens) && tokens[next].kind == sqlTokenWord &&
+				strings.EqualFold(tokens[next].text, "all") {
+				return true
+			}
+		case "discard":
+			if index+1 < len(tokens) && tokens[index+1].kind == sqlTokenWord &&
+				strings.EqualFold(tokens[index+1].text, "all") {
+				return true
+			}
+		}
+		statementStart = false
+	}
+	return false
 }
 
 // ResetSession returns a pooled connection to a reusable state before

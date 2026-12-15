@@ -99,7 +99,7 @@ func (c *SCRAMClient) HandleServerFirst(serverFirst []byte) ([]byte, error) {
 		return nil, fmt.Errorf("auth: SCRAM iteration count %q is out of bounds", iterationsText)
 	}
 
-	saltedPassword, err := pbkdf2.Key(sha256.New, prepareSCRAMPassword(c.password), salt, iterations, sha256.Size)
+	saltedPassword, err := pbkdf2.Key(sha256.New, PrepareSCRAMPassword(c.password), salt, iterations, sha256.Size)
 	if err != nil {
 		return nil, fmt.Errorf("auth: derive SCRAM salted password: %w", err)
 	}
@@ -155,7 +155,7 @@ func hmacSum(key []byte, message string) []byte {
 	return mac.Sum(nil)
 }
 
-// prepareSCRAMPassword applies the SASLprep steps SCRAM relies on, following
+// PrepareSCRAMPassword applies the SASLprep steps SCRAM relies on, following
 // PostgreSQL's server behaviour: when the password is not valid UTF-8 or carries
 // a code point SASLprep prohibits, the raw bytes are used unchanged instead of an
 // error, because the server stored the password the same way and rejecting the
@@ -168,7 +168,7 @@ func hmacSum(key []byte, message string) []byte {
 // The standard library carries no normalization tables and the driver may not add
 // a dependency, and the mapping below covers the steps that change a password
 // rather than its encoding form. Apply both when a dependency is permitted.
-func prepareSCRAMPassword(password string) string {
+func PrepareSCRAMPassword(password string) string {
 	if !utf8.ValidString(password) {
 		return password
 	}
@@ -240,7 +240,7 @@ func prohibitedCodePoint(char rune) bool {
 		return true
 	}
 	// C.4 continues with the last two code points of every plane.
-	return char&0xffff >= 0xfffe && char >= 0x10000
+	return char&0xffff >= 0xfffe
 }
 
 func escapeSCRAMUsername(username string) string {

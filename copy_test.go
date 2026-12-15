@@ -594,7 +594,10 @@ func TestCopyInCloseAfterServerEndedStream(t *testing.T) {
 			wire.ErrorField{Code: wire.ErrorMessage, Value: testAbandoned},
 		)
 		_ = peer.ReadyForQuery(wire.StatusFailedTransaction)
-		drainUntilTerminate(peer)
+		if !expectCopyErrorRollback(peer) {
+			return
+		}
+		waitTerminate(peer)
 	})
 
 	db := sql.OpenDB(&Connector{cfg: peerConfig(t, srv, "")})
@@ -610,7 +613,9 @@ func TestCopyInCloseAfterServerEndedStream(t *testing.T) {
 	if err := statement.Close(); err == nil {
 		t.Fatal("Close = nil, want the server's error to be reported")
 	}
-	_ = tx.Rollback()
+	if err := tx.Rollback(); err != nil {
+		t.Errorf("Rollback after the COPY error: %v", err)
+	}
 }
 
 // drainUntilTerminate ignores late CopyData that the client had already
@@ -620,6 +625,39 @@ func drainUntilTerminate(peer *testpeer.Conn) {
 		typ, _, err := peer.ReadMessage()
 		if err != nil || typ == wire.MsgTerminate {
 			return
+		}
+	}
+}
+
+// expectCopyErrorRollback consumes late copy messages the server drops, then
+// answers the caller's ROLLBACK after a server-detected COPY error.
+func expectCopyErrorRollback(peer *testpeer.Conn) bool {
+	for {
+		typ, payload, err := peer.ReadMessage()
+		if err != nil {
+			peer.Errorf("read after COPY error: %v", err)
+			return false
+		}
+		switch typ {
+		case wire.MsgCopyData, wire.MsgCopyDone, wire.MsgCopyFail:
+			continue
+		case wire.MsgQuery:
+			query, err := wire.DecodeQuery(payload)
+			if err != nil || query != "ROLLBACK" {
+				peer.Errorf("post-COPY query = %q, err %v, want ROLLBACK", query, err)
+				return false
+			}
+			if err := peer.CommandComplete("ROLLBACK"); err != nil {
+				peer.Errorf("ROLLBACK CommandComplete: %v", err)
+				return false
+			}
+			return peer.ReadyForQuery(wire.StatusIdle) == nil
+		case wire.MsgTerminate:
+			peer.Errorf("connection retired before the caller could ROLLBACK")
+			return false
+		default:
+			peer.Errorf("unexpected message %q after COPY error", typ)
+			return false
 		}
 	}
 }
@@ -1126,6 +1164,8 @@ func TestCopyInBinaryScalarEncodings(t *testing.T) {
 		{"uint1", copyUint1, int64(200), []byte{0xc8}},
 		{"uint4", copyUint4, int64(3_000_000_000), []byte{0xb2, 0xd0, 0x5e, 0x00}},
 		{"uint8", copyUint8, int64(1 << 40), []byte{0, 0, 1, 0, 0, 0, 0, 0}},
+		{"uint1 uint64", copyUint1, uint64(200), []byte{0xc8}},
+		{"uint8 uint64 high", copyUint8, ^uint64(0), []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}},
 		{"float4", copyFloat4, float64(1.5), []byte{0x3f, 0xc0, 0, 0}},
 		{"float8", copyFloat8, float64(2.5), []byte{0x40, 0x04, 0, 0, 0, 0, 0, 0}},
 		{pgTypeTime, copyTime, time.Date(1, 1, 1, 3, 4, 5, 500_000_000, time.UTC), timeMicros},
@@ -1162,6 +1202,9 @@ func TestCopyInBinaryScalarEncodings(t *testing.T) {
 		{"uint4 wrong type", copyUint4, "7"},
 		{"uuid malformed", copyUUID, "not-a-uuid"},
 		{"json wrong type", copyJSON, int64(7)},
+		{"uint4 high uint64", copyUint4, uint64(1) << 32},
+		{"date year zero", copyDateDays, time.Date(0, 1, 1, 0, 0, 0, 0, time.UTC)},
+		{"timestamp year 10000", copyTimestamp, time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)},
 	} {
 		if got, err := encodeCopyBinaryValue(tc.kind, tc.value); err == nil {
 			t.Errorf("%s: encodeCopyBinaryValue = %x, want an error", tc.name, got)
@@ -1182,13 +1225,9 @@ func TestCopyInBinaryZonedTimestamp(t *testing.T) {
 	if value := int64(binary.BigEndian.Uint64(got)); value != wantInstant {
 		t.Errorf("zoned timestamp micros = %d, want %d", value, wantInstant)
 	}
-	// Without a session zone the fields stay UTC.
-	utc, err := encodeCopyBinaryValueAt(copyZonedTimestamp, moment, nil)
-	if err != nil {
-		t.Fatalf("encode zoned timestamp without a zone: %v", err)
-	}
-	if value := int64(binary.BigEndian.Uint64(utc)); value != moment.UnixMicro()-pgEpoch.UnixMicro() {
-		t.Errorf("zoneless timestamp micros = %d, want the UTC fields", value)
+	// Without a verified session zone the value cannot be encoded safely.
+	if _, err := encodeCopyBinaryValueAt(copyZonedTimestamp, moment, nil); err == nil {
+		t.Error("encode zoned timestamp without a zone succeeded, want a rejection")
 	}
 }
 
@@ -1333,6 +1372,32 @@ func TestCopyInBinaryTemporal(t *testing.T) {
 	}
 	if got := int64(binary.BigEndian.Uint64(zoned)); got != wantTime {
 		t.Errorf("eight-byte date micros = %d, want the caller's wall clock %d", got, wantTime)
+	}
+	// Time.Sub saturates after about 292 years, so compute the expected values
+	// independently for dates on both sides of that boundary.
+	for _, moment := range []time.Time{
+		time.Date(1700, 1, 2, 0, 0, 0, 0, time.UTC),
+		time.Date(2300, 1, 2, 0, 0, 0, 0, time.UTC),
+		time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC),
+	} {
+		encoded, err := encodeCopyBinaryValue(copyDateDays, moment)
+		if err != nil {
+			t.Fatalf("encode date %s: %v", moment.Format("2006-01-02"), err)
+		}
+		got := int64(int32(binary.BigEndian.Uint32(encoded)))
+		want := (time.Date(moment.Year(), moment.Month(), moment.Day(), 0, 0, 0, 0, time.UTC).Unix() - copyBinaryEpoch.Unix()) / 86400
+		if got != want {
+			t.Errorf("date %s days = %d, want %d", moment.Format("2006-01-02"), got, want)
+		}
+		stamped, err := encodeCopyBinaryValue(copyTimestamp, moment)
+		if err != nil {
+			t.Fatalf("encode timestamp %s: %v", moment.Format("2006-01-02"), err)
+		}
+		gotMicros := int64(binary.BigEndian.Uint64(stamped))
+		wantMicros := (moment.Unix()-copyBinaryEpoch.Unix())*1_000_000 + int64(moment.Nanosecond())/1000
+		if gotMicros != wantMicros {
+			t.Errorf("timestamp %s micros = %d, want %d", moment.Format("2006-01-02"), gotMicros, wantMicros)
+		}
 	}
 }
 
@@ -1750,29 +1815,12 @@ func TestCopyOutServerError(t *testing.T) {
 	}
 }
 
-// TestCopyOutRequiresFirstStatement pins the boundary: a COPY TO STDOUT that is
-// not the first statement of a multi-statement query is rejected, because the
-// driver cannot stream it back after a result set.
-func TestCopyOutRequiresFirstStatement(t *testing.T) {
+// TestCopyRejectsMultiStatementBatchBeforeSend proves COPY cannot share a
+// simple-query batch with another statement, in either position, and that the
+// rejection happens before any statement executes.
+func TestCopyRejectsMultiStatementBatchBeforeSend(t *testing.T) {
 	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
 		if !startupOK(peer) {
-			return
-		}
-		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
-			return
-		}
-		if err := peer.RowDescription([]wire.ColumnDescription{
-			{Name: "?column?", TypeOID: 23, TypeLen: 4, TypeMod: -1, Format: 0},
-		}); err != nil {
-			peer.Errorf("RowDescription: %v", err)
-			return
-		}
-		if err := peer.DataRow([][]byte{[]byte("1")}); err != nil {
-			peer.Errorf("DataRow: %v", err)
-			return
-		}
-		if err := peer.WriteMessage(wire.MsgCopyOutResponse, wire.EncodeCopyInResponse(0, nil)); err != nil {
-			peer.Errorf("CopyOutResponse: %v", err)
 			return
 		}
 		waitTerminate(peer)
@@ -1781,28 +1829,25 @@ func TestCopyOutRequiresFirstStatement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	rows, err := physical.QueryContext(context.Background(), "SELECT 1; COPY t TO STDOUT", nil)
-	if err != nil {
-		t.Fatalf("QueryContext: %v", err)
+	for _, query := range []string{
+		"SELECT 1; COPY t TO STDOUT",
+		"COPY t TO STDOUT; SELECT 1",
+	} {
+		if _, err := physical.QueryContext(context.Background(), query, nil); !errors.Is(err, errCopyMultiStatement) {
+			t.Errorf("QueryContext(%q) error = %v, want %v", query, err, errCopyMultiStatement)
+		}
+		if _, err := physical.ExecContext(context.Background(), query, nil); !errors.Is(err, errCopyMultiStatement) {
+			t.Errorf("ExecContext(%q) error = %v, want %v", query, err, errCopyMultiStatement)
+		}
 	}
-	dest := make([]driver.Value, 1)
-	if err := rows.Next(dest); err != nil {
-		t.Fatalf("first result Next: %v", err)
+	if _, err := physical.PrepareContext(context.Background(),
+		"COPY t FROM STDIN; SELECT 1"); !errors.Is(err, errCopyMultiStatement) {
+		t.Errorf("PrepareContext(COPY FROM in a batch) error = %v, want %v", err, errCopyMultiStatement)
 	}
-	next, ok := rows.(interface{ NextResultSet() error })
-	if !ok {
-		t.Fatalf("rows type %T has no NextResultSet", rows)
+	if physical.netConn == nil {
+		t.Error("a pre-send COPY batch rejection retired the connection")
 	}
-	err = next.NextResultSet()
-	if err == nil {
-		t.Fatal("a COPY stream inside a multi-statement query was accepted")
-	}
-	if !errors.Is(err, errUnexpectedCopyResponse) {
-		t.Fatalf("error = %v, want %v", err, errUnexpectedCopyResponse)
-	}
-	if physical.netConn != nil {
-		t.Error("connection was not retired after the unexpected COPY response")
-	}
+	_ = physical.Close()
 }
 
 // TestCopyStatementThroughQueryExecRequiresHelper pins the pre-send rejection
@@ -1996,7 +2041,7 @@ func TestCopyInRejectsBinaryFormat(t *testing.T) {
 	}
 }
 
-func TestCopyInServerErrorRetires(t *testing.T) {
+func TestCopyInServerErrorKeepsTransaction(t *testing.T) {
 	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
 		if !startupOK(peer) {
 			return
@@ -2019,13 +2064,17 @@ func TestCopyInServerErrorRetires(t *testing.T) {
 			wire.ErrorField{Code: wire.ErrorMessage, Value: "invalid input syntax"},
 		)
 		_ = peer.ReadyForQuery(wire.StatusFailedTransaction)
+		if !expectCopyErrorRollback(peer) {
+			return
+		}
 		waitTerminate(peer)
 	})
 	physical, err := connectPeer(t, srv, "")
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	if _, err := physical.BeginTx(context.Background(), driver.TxOptions{}); err != nil {
+	tx, err := physical.BeginTx(context.Background(), driver.TxOptions{})
+	if err != nil {
 		t.Fatalf("BeginTx: %v", err)
 	}
 	prepared, err := physical.PrepareContext(context.Background(), CopyIn("t", "a"))
@@ -2040,9 +2089,13 @@ func TestCopyInServerErrorRetires(t *testing.T) {
 	if err := ci.Close(); !errors.As(err, &serverErr) || serverErr.Code != "22P02" {
 		t.Fatalf("Close error = %v, want SQLSTATE 22P02", err)
 	}
-	if physical.netConn != nil {
-		t.Error("connection was not retired after a server error during COPY")
+	if physical.netConn == nil {
+		t.Fatal("a server COPY error retired the transaction's connection")
 	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback after the COPY error: %v", err)
+	}
+	_ = physical.Close()
 }
 
 func TestCopyInMidStreamServerError(t *testing.T) {
@@ -2063,13 +2116,17 @@ func TestCopyInMidStreamServerError(t *testing.T) {
 			wire.ErrorField{Code: wire.ErrorMessage, Value: testDuplicateKey},
 		)
 		_ = peer.ReadyForQuery(wire.StatusFailedTransaction)
-		drainUntilTerminate(peer)
+		if !expectCopyErrorRollback(peer) {
+			return
+		}
+		waitTerminate(peer)
 	})
 	physical, err := connectPeer(t, srv, "")
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	if _, err := physical.BeginTx(context.Background(), driver.TxOptions{}); err != nil {
+	tx, err := physical.BeginTx(context.Background(), driver.TxOptions{})
+	if err != nil {
 		t.Fatalf("BeginTx: %v", err)
 	}
 	prepared, err := physical.PrepareContext(context.Background(), CopyIn("t", "a"))
@@ -2082,9 +2139,13 @@ func TestCopyInMidStreamServerError(t *testing.T) {
 	if err := ci.Close(); !errors.As(err, &serverErr) || serverErr.Code != "23505" {
 		t.Fatalf("Close error = %v, want SQLSTATE 23505", err)
 	}
-	if physical.netConn != nil {
-		t.Error("connection was not retired after a mid-stream server error")
+	if physical.netConn == nil {
+		t.Fatal("a mid-stream server COPY error retired the transaction's connection")
 	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback after the mid-stream COPY error: %v", err)
+	}
+	_ = physical.Close()
 }
 
 func TestCopyInRejectsIncompleteCompletion(t *testing.T) {
@@ -2426,5 +2487,64 @@ func TestCopyInEncodingErrorAbortsStream(t *testing.T) {
 	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatalf("Rollback after aborted COPY: %v", err)
+	}
+}
+
+// TestCopyInNoticeHandlerPanicSurfaces proves a panicking NoticeHandler during
+// COPY completion becomes an uncertain command error instead of crashing the
+// process from the completion goroutine.
+func TestCopyInNoticeHandlerPanicSurfaces(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if !peerBegin(peer) {
+			return
+		}
+		if !peerCopyIn(peer, 1) {
+			return
+		}
+		if _, _, _, err := readCopyStream(peer); err != nil {
+			peer.Errorf("copy stream: %v", err)
+			return
+		}
+		_ = peer.NoticeResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: testNoticeSeverity},
+			wire.ErrorField{Code: wire.ErrorCode, Value: testNoticeCode},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: testNoticeMessage},
+		)
+		_ = peer.CommandComplete("COPY 1")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+	cfg := peerConfig(t, srv, "")
+	cfg.NoticeHandler = func(Notice) { panic("handler boom") }
+	connected, err := (&Connector{cfg: cfg}).Connect(context.Background())
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	physical := connected.(*conn)
+	defer func() { _ = physical.Close() }()
+	if _, err := physical.BeginTx(context.Background(), driver.TxOptions{}); err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	prepared, err := physical.PrepareContext(context.Background(), CopyIn("t", "a"))
+	if err != nil {
+		t.Fatalf("PrepareContext: %v", err)
+	}
+	ci := prepared.(*copyIn)
+	if _, err := ci.Exec([]driver.Value{"1"}); err != nil {
+		t.Fatalf("Exec row: %v", err)
+	}
+	err = ci.Close()
+	if err == nil || !strings.Contains(err.Error(), "notice handler panicked") {
+		t.Fatalf("Close error = %v, want the recovered handler failure", err)
+	}
+	var uncertainErr *UncertainError
+	if !errors.As(err, &uncertainErr) {
+		t.Errorf("Close error = %v, want *UncertainError", err)
+	}
+	if physical.netConn != nil {
+		t.Error("a panicking handler left the COPY connection reusable")
 	}
 }

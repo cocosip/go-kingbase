@@ -93,8 +93,11 @@ func (c *typeCatalog) resolve(oid uint32) (typeInfo, bool) {
 		if !found {
 			return typeInfo{}, false
 		}
-		if info.kind != 'd' || info.baseOID == 0 || info.baseOID == oid {
+		if info.kind != 'd' {
 			return info, true
+		}
+		if info.baseOID == 0 || info.baseOID == oid {
+			return typeInfo{}, false
 		}
 		oid = info.baseOID
 	}

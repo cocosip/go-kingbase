@@ -5,6 +5,8 @@ package live_test
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"testing"
 	"time"
 
@@ -172,9 +174,13 @@ func TestLiveTransactionOptions(t *testing.T) {
 
 func TestLiveCancelAndRecovery(t *testing.T) {
 	_, conn, _ := liveDB(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
 	started := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	_, err := conn.QueryContext(ctx, "SELECT pg_sleep(5)")
+	_, err := conn.ExecContext(ctx, "SELECT pg_sleep(5)")
 	cancel()
 	if err == nil {
 		t.Fatal("cancelled pg_sleep returned no error")
@@ -182,7 +188,13 @@ func TestLiveCancelAndRecovery(t *testing.T) {
 	if elapsed := time.Since(started); elapsed > 3*time.Second {
 		t.Errorf("cancellation took %s", elapsed)
 	}
-	t.Logf("cancel error type: %T", err)
+	if errors.Is(err, driver.ErrBadConn) {
+		t.Fatalf("cancelled command was reported as ErrBadConn and could be replayed: %v", err)
+	}
+	var serverErr *kingbase.Error
+	if !errors.As(err, &serverErr) || serverErr.Code != "57014" {
+		t.Fatalf("cancel error = %T %v, want SQLSTATE 57014", err, err)
+	}
 	db, second, _ := liveDB(t)
 	defer func() { _ = second.Close() }()
 	var value int64

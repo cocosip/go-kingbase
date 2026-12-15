@@ -482,3 +482,140 @@ func TestNumInputPerMode(t *testing.T) {
 		}
 	}
 }
+
+// TestPreparedStatementRepreparesAfterDeallocateAll proves a cached handle from
+// before DEALLOCATE ALL/DISCARD ALL is re-parsed on the same connection instead
+// of binding a server statement that no longer exists.
+func TestPreparedStatementRepreparesAfterDeallocateAll(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if !describePrepared(peer, "SELECT 1", nil) {
+			return
+		}
+		payload, ok := expectMessage(peer, wire.MsgQuery)
+		if !ok {
+			return
+		}
+		if query, err := wire.DecodeQuery(payload); err != nil || query != "DEALLOCATE ALL" {
+			peer.Errorf("deallocate query = %q, err %v, want DEALLOCATE ALL", query, err)
+			return
+		}
+		_ = peer.CommandComplete("DEALLOCATE ALL")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+
+		if !describePrepared(peer, "SELECT 1", nil) {
+			return
+		}
+		if !readBind(peer, "kb_stmt_0", nil, false, nil) {
+			return
+		}
+		_ = peer.WriteMessage(wire.MsgBindComplete, nil)
+		_ = peer.CommandComplete("SELECT 1")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		if !closeStatement(peer, "kb_stmt_0") {
+			return
+		}
+		waitTerminate(peer)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	prepared, err := physical.PrepareContext(context.Background(), "SELECT 1")
+	if err != nil {
+		t.Fatalf("PrepareContext: %v", err)
+	}
+	statement := prepared.(*stmt)
+	if _, err := physical.ExecContext(context.Background(), "DEALLOCATE ALL", nil); err != nil {
+		t.Fatalf("DEALLOCATE ALL: %v", err)
+	}
+	if _, err := statement.ExecContext(context.Background(), nil); err != nil {
+		t.Errorf("statement Exec after DEALLOCATE ALL = %v, want a transparent re-prepare", err)
+	}
+	if physical.netConn == nil {
+		t.Error("a transparent re-prepare retired the synchronized connection")
+	}
+	if err := statement.Close(); err != nil {
+		t.Errorf("Close after re-prepare = %v", err)
+	}
+	_ = physical.Close()
+}
+
+// TestPreparedStatementReprepareKeepsExistingStatement covers a reset statement
+// that failed before deallocating: the re-Parse sees duplicate_prepared_statement
+// and the cached handle stays valid.
+func TestPreparedStatementReprepareKeepsExistingStatement(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if !describePrepared(peer, "SELECT 1", nil) {
+			return
+		}
+		payload, ok := expectMessage(peer, wire.MsgQuery)
+		if !ok {
+			return
+		}
+		if query, err := wire.DecodeQuery(payload); err != nil || query != "DEALLOCATE ALL" {
+			peer.Errorf("deallocate query = %q, err %v, want DEALLOCATE ALL", query, err)
+			return
+		}
+		_ = peer.ErrorResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: testSeverity},
+			wire.ErrorField{Code: wire.ErrorCode, Value: "42501"},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: "permission denied"},
+		)
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+
+		parsePayload, ok := expectMessage(peer, wire.MsgParse)
+		if !ok {
+			return
+		}
+		name, sql, _, err := wire.DecodeParse(parsePayload)
+		if err != nil || sql != "SELECT 1" {
+			peer.Errorf("re-Parse = %q, err %v", sql, err)
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgDescribe); !ok {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgSync); !ok {
+			return
+		}
+		_ = peer.ErrorResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: testSeverity},
+			wire.ErrorField{Code: wire.ErrorCode, Value: "42P05"},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: "prepared statement already exists"},
+		)
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+
+		if !readBind(peer, name, nil, false, nil) {
+			return
+		}
+		_ = peer.WriteMessage(wire.MsgBindComplete, nil)
+		_ = peer.CommandComplete("SELECT 1")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	prepared, err := physical.PrepareContext(context.Background(), "SELECT 1")
+	if err != nil {
+		t.Fatalf("PrepareContext: %v", err)
+	}
+	statement := prepared.(*stmt)
+	if _, err := physical.ExecContext(context.Background(), "DEALLOCATE ALL", nil); err == nil {
+		t.Fatal("failed DEALLOCATE ALL returned nil")
+	}
+	if _, err := statement.ExecContext(context.Background(), nil); err != nil {
+		t.Errorf("statement Exec after the failed reset = %v, want the existing statement to stay usable", err)
+	}
+	if physical.netConn == nil {
+		t.Error("duplicate prepared statement error retired the connection")
+	}
+	_ = physical.Close()
+}

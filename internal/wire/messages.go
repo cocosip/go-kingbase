@@ -451,6 +451,9 @@ func DecodeCopyInResponse(payload []byte) (CopyInResponse, error) {
 		if err != nil {
 			return CopyInResponse{}, err
 		}
+		if columnFormat != 0 && columnFormat != 1 {
+			return CopyInResponse{}, fmt.Errorf("wire: unknown copy column format %d", columnFormat)
+		}
 		resp.ColumnFormats = append(resp.ColumnFormats, columnFormat)
 	}
 	return resp, d.end()
@@ -635,6 +638,9 @@ func DecodeClose(payload []byte) (kind byte, name string, err error) {
 	if err != nil {
 		return 0, "", err
 	}
+	if raw != 'S' && raw != 'P' {
+		return 0, "", fmt.Errorf("wire: unknown close kind %q", byte(raw))
+	}
 	if name, err = d.cstring(); err != nil {
 		return 0, "", err
 	}
@@ -773,6 +779,9 @@ func DecodeDescribe(payload []byte) (kind byte, name string, err error) {
 		return 0, "", err
 	}
 	kind = byte(rawKind)
+	if kind != 'S' && kind != 'P' {
+		return 0, "", fmt.Errorf("wire: unknown describe kind %q", kind)
+	}
 	name, err = d.cstring()
 	if err != nil {
 		return 0, "", err
@@ -788,6 +797,9 @@ func DecodeExecute(payload []byte) (portal string, maxRows int32, err error) {
 	}
 	if maxRows, err = d.int32(); err != nil {
 		return "", 0, err
+	}
+	if maxRows < 0 {
+		return "", 0, fmt.Errorf("wire: negative execute max rows %d", maxRows)
 	}
 	return portal, maxRows, d.end()
 }

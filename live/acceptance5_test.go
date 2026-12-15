@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"testing"
 	"time"
 
@@ -36,6 +37,15 @@ func TestLiveColumnMetadata(t *testing.T) {
 		t.Logf("column=%s database=%s scan=%v length=%d/%t nullable=%t/%t",
 			column.Name(), column.DatabaseTypeName(), column.ScanType(), length,
 			lengthOK, nullable, nullableOK)
+		if !nullable || nullableOK {
+			t.Errorf("column %s nullable = %t/%t, want the unknown (true,false) pair", column.Name(), nullable, nullableOK)
+		}
+	}
+	wantScan := []reflect.Type{reflect.TypeOf(int64(0)), reflect.TypeOf(""), reflect.TypeOf(time.Time{})}
+	for i, column := range columns {
+		if column.ScanType() != wantScan[i] {
+			t.Errorf("column %s ScanType = %v, want %v", column.Name(), column.ScanType(), wantScan[i])
+		}
 	}
 	if columns[0].DatabaseTypeName() != "INT4" || columns[1].DatabaseTypeName() != "VARCHAR" ||
 		columns[2].DatabaseTypeName() != "DATE" {

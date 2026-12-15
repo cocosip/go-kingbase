@@ -138,6 +138,18 @@ func liveCheckBinaryValues(ctx context.Context, t *testing.T, conn *sql.Conn, ta
 	if total != 2 {
 		t.Errorf("imported rows = %d, want 2 (one value row and one NULL row)", total)
 	}
+	nullConditions := make([]string, len(names))
+	for i, name := range names {
+		nullConditions[i] = name + " IS NULL"
+	}
+	var nullRows int
+	if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM "+table+" WHERE "+
+		strings.Join(nullConditions, " AND ")).Scan(&nullRows); err != nil {
+		t.Fatalf("count NULL row: %v", err)
+	}
+	if nullRows != 1 {
+		t.Errorf("fully-NULL rows = %d, want 1", nullRows)
+	}
 	if i2.Int64 != -12 || i4.Int64 != 123456 || i8.Int64 != 1<<40 {
 		t.Errorf("integers = %d/%d/%d, want -12/123456/%d", i2.Int64, i4.Int64, i8.Int64, int64(1)<<40)
 	}
@@ -208,16 +220,12 @@ func liveRejectBinaryRows(ctx context.Context, t *testing.T, conn *sql.Conn, tab
 	}
 	_ = bad.Close()
 	_ = tx.Rollback()
-	_, fresh, _ := liveDB(t)
-	var before, after int
-	if err := fresh.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&after); err != nil {
+	var after int
+	if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&after); err != nil {
 		t.Fatalf("count after the failed import: %v", err)
 	}
-	if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&before); err != nil {
-		t.Fatalf("count before the failed import: %v", err)
-	}
-	if after != before {
-		t.Errorf("rows after the failed import = %d, want %d", after, before)
+	if after != 2 {
+		t.Errorf("rows after the failed import = %d, want the 2 rows imported before it", after)
 	}
 }
 

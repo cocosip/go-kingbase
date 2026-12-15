@@ -4,6 +4,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestEnvironmentFallbackFillsAbsentFields(t *testing.T) {
@@ -58,6 +59,27 @@ func TestEnvironmentFallbackRejectsConflicts(t *testing.T) {
 	_, err := ParseConfig("user=alice")
 	if err == nil || !strings.Contains(err.Error(), "conflicting environment variables") {
 		t.Fatalf("ParseConfig = %v, want a conflict error", err)
+	}
+}
+
+// TestEnvironmentAliasesWithEquivalentValuesAgree proves normalized spellings
+// of the same setting are not treated as a conflict.
+func TestEnvironmentAliasesWithEquivalentValuesAgree(t *testing.T) {
+	t.Setenv("KINGBASE_KEEPALIVES", "yes")
+	t.Setenv("KINGBASE_KEEP_ALIVES", "true")
+	t.Setenv("KINGBASE_CLIENTENCODING", "utf8")
+	t.Setenv("KINGBASE_CLIENT_ENCODING", "UTF-8")
+	t.Setenv("KINGBASE_CONNECT_TIMEOUT", "5")
+	t.Setenv("KINGBASE_CONNECTTIMEOUT", "05")
+	cfg, err := ParseConfig("host=h user=alice")
+	if err != nil {
+		t.Fatalf("ParseConfig rejected equivalent aliases: %v", err)
+	}
+	if !cfg.KeepAlives {
+		t.Error("KeepAlives = false, want the yes/true value")
+	}
+	if cfg.ConnectTimeout != 5*time.Second {
+		t.Errorf("ConnectTimeout = %v, want 5s", cfg.ConnectTimeout)
 	}
 }
 

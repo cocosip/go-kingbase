@@ -135,7 +135,7 @@ func skipSQLTrivia(query string, i int) (int, bool, error) {
 		return i, true, nil
 	case query[i] == '-' && i+1 < len(query) && query[i+1] == '-':
 		i += 2
-		for i < len(query) && query[i] != '\n' {
+		for i < len(query) && query[i] != '\n' && query[i] != '\r' {
 			i++
 		}
 		return i, true, nil
@@ -306,7 +306,7 @@ func startsWithSQLInsert(query string) bool {
 		}
 		if i+1 < len(query) && query[i] == '-' && query[i+1] == '-' {
 			i += 2
-			for i < len(query) && query[i] != '\n' {
+			for i < len(query) && query[i] != '\n' && query[i] != '\r' {
 				i++
 			}
 			continue

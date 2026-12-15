@@ -41,7 +41,6 @@ func TestPlanPlaceholders(t *testing.T) {
 		{"named colon", "SELECT * FROM t WHERE id = :id AND name = :name", "SELECT * FROM t WHERE id = $1 AND name = $2", 2},
 		{"named repeated", "SELECT :id, :id + 1", "SELECT $1, $1 + 1", 1},
 		{"named at", "SELECT * FROM t WHERE id = @id", "SELECT * FROM t WHERE id = $1", 1},
-		{"unterminated quote", "SELECT 'a?b", "SELECT 'a?b", 0},
 		{"doubled quotes", "SELECT '', '' , ?", "SELECT '', '' , $1", 1},
 		{
 			"literals and comments",
@@ -69,6 +68,17 @@ func TestPlanPlaceholders(t *testing.T) {
 				t.Errorf("args = %d, want %d", plan.args, tc.args)
 			}
 		})
+	}
+}
+
+// TestPlanPlaceholdersRejectsMissingExplicitIndex proves $n indexes are checked
+// for contiguity before any bytes reach the server.
+func TestPlanPlaceholdersRejectsMissingExplicitIndex(t *testing.T) {
+	for _, query := range []string{"SELECT $2", "SELECT $1, $3"} {
+		if _, err := planPlaceholders(pgModeProfile, query); err == nil ||
+			!strings.Contains(err.Error(), "missing placeholder") {
+			t.Errorf("planPlaceholders(%q) error = %v, want a missing-placeholder rejection", query, err)
+		}
 	}
 }
 
@@ -531,50 +541,57 @@ func TestPlanPlaceholdersRejectsMixedOrder(t *testing.T) {
 	}
 }
 
-// TestPlanPlaceholdersLiteralSpansToEnd covers the comment and dollar-quote
-// spans that run to the end of the statement.
+// TestPlanPlaceholdersLiteralSpansToEnd covers a line comment that legally runs
+// to the end of the statement.
 func TestPlanPlaceholdersLiteralSpansToEnd(t *testing.T) {
-	cases := []struct {
-		name  string
-		query string
-	}{
-		{"line comment at end", "SELECT 1 -- ?"},
-		{"unterminated block comment", "SELECT /* ?"},
-		{"unterminated dollar quote", "SELECT $tag$ ?"},
+	const query = "SELECT 1 -- ?"
+	plan, err := planPlaceholders(pgModeProfile, query)
+	if err != nil {
+		t.Fatalf("planPlaceholders: %v", err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			plan, err := planPlaceholders(pgModeProfile, tc.query)
-			if err != nil {
-				t.Fatalf("planPlaceholders: %v", err)
-			}
-			if plan.query != tc.query || plan.args != 0 {
-				t.Fatalf("plan = %q args %d, want the statement untouched with no argument", plan.query, plan.args)
-			}
-		})
+	if plan.query != query || plan.args != 0 {
+		t.Fatalf("plan = %q args %d, want the statement untouched with no argument", plan.query, plan.args)
 	}
 }
 
-// TestPlanPlaceholdersBracketIdentifiers covers SQLServer bracket quoting,
-// including the doubled ]] escape and an unterminated identifier.
+// TestPlanPlaceholdersBracketIdentifiers covers SQLServer bracket quoting with
+// its doubled ]] escape.
 func TestPlanPlaceholdersBracketIdentifiers(t *testing.T) {
+	plan, err := planPlaceholders(sqlserverModeProfile, "SELECT [a]]b], ?")
+	if err != nil {
+		t.Fatalf("planPlaceholders: %v", err)
+	}
+	if plan.query != "SELECT [a]]b], $1" || plan.args != 1 {
+		t.Fatalf("plan = %q args %d, want the bracket identifier untouched and one placeholder", plan.query, plan.args)
+	}
+}
+
+// TestPlanPlaceholdersRejectsUnterminatedLexemes proves a quote, bracket,
+// comment or dollar quote left open fails before the statement is sent.
+func TestPlanPlaceholdersRejectsUnterminatedLexemes(t *testing.T) {
 	cases := []struct {
-		name  string
-		query string
-		want  string
-		args  int
+		name   string
+		query  string
+		expect string
 	}{
-		{"escaped bracket", "SELECT [a]]b], ?", "SELECT [a]]b], $1", 1},
-		{"unterminated bracket", "SELECT [a, ?", "SELECT [a, ?", 0},
+		{"single quote", "SELECT 'a?b", "unterminated string literal"},
+		{"double quote", `SELECT "a`, "unterminated quoted identifier"},
+		{"backtick", "SELECT `a", "unterminated quoted identifier"},
+		{"bracket", "SELECT [a", "unterminated quoted identifier"},
+		{"block comment", "SELECT /* ?", "unterminated block comment"},
+		{"dollar quote", "SELECT $tag$ ?", "unterminated dollar-quoted string"},
 	}
 	for _, tc := range cases {
+		profile := pgModeProfile
+		switch tc.name {
+		case "backtick":
+			profile = mysqlModeProfile
+		case "bracket":
+			profile = sqlserverModeProfile
+		}
 		t.Run(tc.name, func(t *testing.T) {
-			plan, err := planPlaceholders(sqlserverModeProfile, tc.query)
-			if err != nil {
-				t.Fatalf("planPlaceholders: %v", err)
-			}
-			if plan.query != tc.want || plan.args != tc.args {
-				t.Fatalf("plan = %q args %d, want %q args %d", plan.query, plan.args, tc.want, tc.args)
+			if _, err := planPlaceholders(profile, tc.query); err == nil || !strings.Contains(err.Error(), tc.expect) {
+				t.Fatalf("planPlaceholders(%q) error = %v, want %q", tc.query, err, tc.expect)
 			}
 		})
 	}

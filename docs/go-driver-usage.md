@@ -65,10 +65,10 @@ no TLS fails until you pass `sslmode=disable`. The driver never falls back from 
 | `connect_timeout` | seconds | none | bounds the whole initialization, not just the dial |
 | `application_name` | string | — | reported to the server |
 | `fallback_application_name` | string | — | used when `application_name` is empty |
-| `client_encoding` | `utf8` | `utf8` | only UTF8 is implemented, and it is verified against the server at connect |
+| `client_encoding` | `utf8` | `utf8` | only UTF8 is implemented, and it (with `DateStyle` and `standard_conforming_strings`) is verified against the server at connect |
 | `options` | startup options | — | passed as a startup parameter |
 | `search_path` | schema list | — | passed as a startup parameter |
-| `keepalives`, `keepalives_idle` | boolean, duration | `keepalives=true` | TCP keepalive tuning; `keepalives_interval`/`keepalives_count` are rejected (F-105). `keepalives=true` with no `keepalives_idle` probes with the driver's default interval; `keepalives_idle=0` selects the same default and `keepalives=0` disables probing |
+| `keepalives`, `keepalives_idle` | boolean, integer seconds | `keepalives=true` | TCP keepalive tuning; `keepalives_interval`/`keepalives_count` are rejected (F-105). `keepalives=true` with no `keepalives_idle` probes with the driver's default interval; `keepalives_idle=0` selects the same default and `keepalives=0` disables probing |
 | `target_session_attrs` | `any`, `read-write`, `read-only` | `any` | opt-in multi-host target selection |
 | `binary_parameters` | boolean | `false` | send parameters in binary form where the target type is known |
 | `disable_prepared_binary_result` | boolean | `false` | keep prepared results in text form |
@@ -79,11 +79,23 @@ environment with a `KINGBASE_` prefix (`KINGBASE_HOST`, `KINGBASE_PASSWORD`,
 `KINGBASE_SSLMODE`, …); an explicit DSN value always wins, and two aliases of one parameter that
 disagree are an error.
 
-Two session settings the text decoders depend on are requested and verified at connect: the driver
-sends `client_encoding=UTF8` and `DateStyle=ISO`. A session that reports another encoding or a
-non-ISO `DateStyle` (for example a role-level `SET datestyle = 'SQL, DMY'`) is rejected at connect
-with a named error, and a mid-session change retires the connection, because the date and timestamp
-results are decoded from ISO text.
+Three session settings the text decoders and literal lexer depend on are verified at connect: the
+driver sends `client_encoding=UTF8` and `DateStyle=ISO` and requires the server to report both plus
+`standard_conforming_strings=on`. A session that reports another encoding, a non-ISO `DateStyle`, a
+legacy literal mode or omits any of the three reports (for example a role-level
+`SET datestyle = 'SQL, DMY'`) is rejected at connect with a named error, and a mid-session change
+retires the connection, because dates and timestamps are decoded from ISO text and the placeholder
+lexer assumes standard string literals.
+
+Two more server GUCs affect text rendering but not literal or date parsing. `IntervalStyle` is not
+required at connect: prepared interval results request binary only when the server reports
+`postgres`; for any other value or an absent report they stay text so direct and prepared results
+share the server's spelling, and a mid-session change away from `postgres` retires the connection
+so cached result formats cannot mix the two. `extra_float_digits` is supported by the server but is
+not part of the protocol's `ParameterStatus` report; the driver does not set or monitor it. Lowering
+it changes text float rendering and can lose precision compared with prepared binary results, so
+keep the session default (or use prepared binary results) when exact float text round-tripping
+matters.
 
 ### Programmatic configuration
 
@@ -203,6 +215,11 @@ read. `Query`/`Exec` reject the row-framed COPY forms before sending anything, b
 helper owns the import stream; a server-side `COPY ... TO <file|program>` is refused with its own
 error because it returns no payload to the client.
 
+A server-detected error during the import is a definite statement failure: the backend ends copy-in
+mode, reports the error and leaves the session synchronized, so the caller can still `Rollback` the
+transaction and reuse the connection. A client-side abort (`CopyFail`) likewise leaves the
+transaction decision to the caller.
+
 An explicit `FORMAT` turns an import into a payload stream: `CopyInRaw`, `CopyInRawBinary` and a
 hand-written `COPY ... FROM STDIN WITH (FORMAT 'csv')` forward each `Exec` argument unchanged, so the
 caller owns the framing. The option is recognised as `FORMAT csv`, `FORMAT 'csv'`, `FORMAT "csv"` and
@@ -227,7 +244,7 @@ for rows.Next() {
 }
 ```
 
-`Exec`, a prepared statement, statement arguments, a COPY that is not the first statement and a
+`Exec`, a prepared statement, statement arguments, a COPY combined with any other statement and a
 server-side `COPY ... TO <file>` are rejected. Closing an export early drains to a reusable session.
 
 ## Transactions, cursors, listeners and metadata
@@ -254,6 +271,11 @@ authorization and settings, closes cursors, unlistens, releases session advisory
 plans and drops temporary tables without deallocating prepared statements. State a server-side
 function changes outside the statement text the driver sends is not observable and is not
 detected.
+
+If a caller executes `DEALLOCATE ALL` or `DISCARD ALL`, the server removes all named prepared
+statements. A cached `Stmt` re-parses itself on its next use on the same connection, so pinned and
+pooled handles remain usable after a successful reset; if the reset statement failed and left the
+old statement in place, the duplicate-name reply keeps the existing handle valid.
 
 Notices are delivered to `Config.NoticeHandler` (`Notice{Severity, Code, Message}`); the default
 discards them instead of writing to stderr, and a handler must not issue a command on the same
@@ -319,7 +341,7 @@ scoped to the released PG-wire target: a `defer` row is an explicit non-promise,
 | `compatibility_mode` / `compatible_mode` / `mode` / `database_mode` | keep | Aliases declare client semantics only; verified server evidence wins and a conflict fails at connect. |
 | `wire_protocol` | keep | `pg` is the supported transport; `mysql` fails clearly until M5 ships. There is no auto value. |
 | `sslmode`, certificate paths | keep | `require`, `verify-ca`, `verify-full`, `disable`; missing trust material is an error, never a plaintext fallback. |
-| `binary_parameters` | keep | Applies to server-prepared parameters and verified explicit `$n::pg_catalog.type` targets; raw bytes without a target stay text plus server inference. |
+| `binary_parameters` | keep | Applies to server-prepared parameters and verified explicit `$n::pg_catalog.type` targets; raw bytes without a target stay text only while valid UTF-8 without a NUL or backslash, otherwise use the binary parameter format with server inference. |
 | `get_last_insert_id` / `get_auto_increment_id` | replace | Restricted opt-in generated-ID capture through one catalog-resolved `RETURNING` path in every compatibility mode; `LastInsertId` returns a typed unavailable/overflow error, never zero. |
 | Explicit `nextval`/`currval` sequence calls | replace | Caller SQL on one pinned `*sql.Conn`; the driver never guesses with `MAX()` or last-sequence state and offers no portable sequence helper. |
 | `client_encoding` | keep | UTF8/UTF-8 only in this release; other encodings fail before a connection is published. |
@@ -330,7 +352,7 @@ scoped to the released PG-wire target: a `defer` row is an explicit non-promise,
 | Official shape | Status | Go contract |
 |---|---|---|
 | `CopyIn(table, columns...)` / `CopyInSchema` | keep | Returns a `COPY ... FROM STDIN` statement string; prepare on a pinned transaction, `Exec` rows, zero-argument `Exec` to flush and finish, then close. It is not a returned writer. |
-| `CopyOut` / exporter | replace | `COPY ... TO STDOUT` through `QueryContext`: one `copy` column of protocol chunks (text or binary). `Exec`, prepared statements, arguments, a COPY that is not the first statement and `COPY ... TO <file>` fail closed; closing early drains to ReadyForQuery. |
+| `CopyOut` / exporter | replace | `COPY ... TO STDOUT` through `QueryContext`: one `copy` column of protocol chunks (text or binary). `Exec`, prepared statements, arguments, a COPY combined with any other statement and `COPY ... TO <file>` fail closed; closing early drains to ReadyForQuery. |
 | `QuoteIdentifier` | keep | Quotes one identifier; callers still build only bounded SQL fragments. |
 | `Array` / typed arrays | replace | The generic `Array[T]` Scanner/Valuer handles rectangular text arrays; default results stay opaque text. |
 | `VarChar`, `VarCharMax`, `NVarCharMax`, `NChar` | keep | Compatibility wrappers implement `driver.Valuer`/`sql.Scanner` and keep their text intent through bind. |

@@ -584,6 +584,20 @@ func sameParameterValue(kind paramKind, a, b string) bool {
 				return left == right
 			}
 		}
+	case paramKeepalives, paramBinaryParameters, paramDisablePreparedBinaryResult, paramGetLastInsertID:
+		if left, err := parseBoolParameter("parameter", a); err == nil {
+			if right, err := parseBoolParameter("parameter", b); err == nil {
+				return left == right
+			}
+		}
+	case paramClientEncoding:
+		return isUTF8(a) && isUTF8(b)
+	case paramConnectTimeout, paramKeepalivesIdle:
+		if left, err := strconv.ParseInt(a, 10, 64); err == nil {
+			if right, err := strconv.ParseInt(b, 10, 64); err == nil {
+				return left == right
+			}
+		}
 	}
 	return a == b
 }
@@ -1131,6 +1145,10 @@ func parseURLAuthority(authority string) ([]string, []int, error) {
 		host, port, err := splitHostPort(part)
 		if err != nil {
 			return nil, nil, err
+		}
+		host, err = url.PathUnescape(host)
+		if err != nil {
+			return nil, nil, fmt.Errorf("kingbase: invalid escaped host %q in the DSN URL: %w", part, err)
 		}
 		hosts[i] = host
 		ports[i] = port

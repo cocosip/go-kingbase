@@ -1449,6 +1449,76 @@ func TestQueryCancelOnlyContextInterruptsRead(t *testing.T) {
 	}
 }
 
+// TestExecFinalTagWithoutCountReportsUnknownRowsAffected proves a batch reports
+// the final tag's count, not a stale count from an earlier statement.
+func TestExecFinalTagWithoutCountReportsUnknownRowsAffected(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgQuery); !ok {
+			return
+		}
+		if err := peer.CommandComplete("UPDATE 1"); err != nil {
+			peer.Errorf("CommandComplete: %v", err)
+			return
+		}
+		if err := peer.CommandComplete("SET"); err != nil {
+			peer.Errorf("CommandComplete: %v", err)
+			return
+		}
+		if err := peer.ReadyForQuery(wire.StatusIdle); err != nil {
+			peer.Errorf("ReadyForQuery: %v", err)
+			return
+		}
+		waitTerminate(peer)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = physical.Close() }()
+	result, err := physical.ExecContext(context.Background(), "UPDATE t SET x = 1; SET x = 1", nil)
+	if err != nil {
+		t.Fatalf("ExecContext: %v", err)
+	}
+	if affected, err := result.RowsAffected(); err != nil || affected != -1 {
+		t.Fatalf("RowsAffected = %d, %v, want -1 for the final SET tag", affected, err)
+	}
+}
+
+// TestStatementTextRejectsNULBeforeSend proves SQL carrying an embedded NUL is
+// refused before any protocol frame is written.
+func TestStatementTextRejectsNULBeforeSend(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		waitTerminate(peer)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = physical.Close() }()
+	const query = "SELECT 1\x00junk"
+	if _, err := physical.QueryContext(context.Background(), query, nil); err == nil ||
+		!strings.Contains(err.Error(), "NUL") {
+		t.Errorf("QueryContext error = %v, want a NUL rejection", err)
+	}
+	if _, err := physical.ExecContext(context.Background(), query, nil); err == nil ||
+		!strings.Contains(err.Error(), "NUL") {
+		t.Errorf("ExecContext error = %v, want a NUL rejection", err)
+	}
+	if _, err := physical.PrepareContext(context.Background(), query); err == nil ||
+		!strings.Contains(err.Error(), "NUL") {
+		t.Errorf("PrepareContext error = %v, want a NUL rejection", err)
+	}
+	if physical.netConn == nil {
+		t.Error("a pre-send NUL rejection retired the connection")
+	}
+}
+
 func TestQueryEmptySQL(t *testing.T) {
 	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
 		if !startupOK(peer) {
