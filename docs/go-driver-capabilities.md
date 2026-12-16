@@ -27,7 +27,7 @@ DSN parsing, bounded PG-wire framing, a scripted offline peer, the startup excha
 | F-105 | TCP keepalive | P2 | offline | `keepalives_idle` maps onto the dialer; `keepalives_interval`/`keepalives_count` fail explicitly as unsupported parameters | done | done | n/a |
 | F-106 | Multiple hosts and target_session_attrs | P2 | live | Separate opt-in target-selection policy; no protocol or port fallback | done | done | accepted |
 | F-107 | Environment-variable fallback (`KINGBASE_*`) | P2 | offline | explicit parameters win and are never re-read for a configuration the parser already produced, so the connector path cannot be overridden; names are case-insensitive and aliases that differ only in case are not a conflict | done | done | n/a |
-| F-108 | Parameter-name normalization | P0 | offline | lowercase + strip `_`, so `connect_timeout`/`connectTimeout` collapse; explicit aliases: `compatibility_mode` ← `compatible_mode`, `mode`, `database_mode` | done | done | n/a |
+| F-108 | Parameter-name normalization | P0 | offline | lowercase + strip `_`, so `connect_timeout`/`connectTimeout` collapse; canonical `compatibilityMode` (OceanBase-compatible spelling), with `compatibility_mode`/`compatibleMode` and aliases `mode`, `database_mode` accepted | done | done | n/a |
 | F-109 | Case-insensitive enum values | P0 | offline | `MYSQL` / `MySQL` / `mysql` equivalent | done | done | n/a |
 | F-110 | Values that keep their case | P0 | offline | `user`, `password`, `dbname`, paths, runtime parameter values are not folded | done | done | n/a |
 | F-111 | URL percent-decoding | P0 | offline | `app%40tenant` → `app@tenant`, decode before folding | done | done | n/a |

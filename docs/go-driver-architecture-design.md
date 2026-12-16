@@ -124,7 +124,7 @@ flowchart TD
 - Inspected SDKs use PG-v3 messages. Sample PG-style kernel values do not prove that every V8/V9 release has identical kernel, protocol extensions or authentication.
 - Record raw server_version/server_version_num when supplied and raw product release from a bounded verified version query. SELECT version() is a candidate for V16; do not invent a product function. Preserve unparsed strings and report unknown fields. A required but unestablished identity prevents acceptance of that profile.
 - Sampled official mode documentation describes instance-initialization selection. Do not assert CREATE DATABASE ... DBCOMPATIBILITY support or mutable per-database modes without release-specific evidence. Read through the intended target connection without inferring where the mode is stored. V14 checks scope without requiring unsupported DDL.
-- compatibility_mode declares client semantics; it never changes the server mode. Startup/verified-query evidence is authoritative; a conflicting explicit declaration fails. If discovery is unavailable, an explicit declaration is allowed only as labelled unverified fallback, subject to identity/catalog requirements (§9).
+- compatibilityMode declares client semantics; it never changes the server mode. Startup/verified-query evidence is authoritative; a conflicting explicit declaration fails. If discovery is unavailable, an explicit declaration is allowed only as labelled unverified fallback, subject to identity/catalog requirements (§9).
 - V8R3 compatible_level is historical evidence, not an established V9 synonym. V8 is later work; V11/V13 gate future claims.
 - PG and sys catalog names are candidates verified per profile. Generated SDK lists do not establish live namespace, shape or access permissions.
 
@@ -137,14 +137,14 @@ The native MySQL extension is a candidate second backend (Appendix C). Actual li
 ## 4. Connection String
 
 ```text
-kingbase://user:pass@host:54321/db?compatibility_mode=mysql&wire_protocol=pg&sslmode=require
+kingbase://user:pass@host:54321/db?compatibilityMode=mysql&wire_protocol=pg&sslmode=require
 ```
 
-compatibility_mode selects semantics; wire_protocol selects transport. There is no user-selected product-version/catalog table. Required identity and metadata come from physical initialization.
+compatibilityMode selects semantics; wire_protocol selects transport. There is no user-selected product-version/catalog table. Required identity and metadata come from physical initialization.
 
 | Parameter | Values | Default | Contract |
 |---|---|---|---|
-| compatibility_mode | auto / pg / oracle / mysql / sqlserver | auto | aliases compatible_mode, compatiblemode, mode, database_mode; names fold case and underscores; never changes server mode |
+| compatibilityMode | auto / pg / oracle / mysql / sqlserver | auto | OceanBase-compatible canonical spelling; variants compatibility_mode, compatibleMode and aliases mode, database_mode; names fold case and underscores; never changes server mode |
 | wire_protocol | pg / mysql | pg | no auto value; mysql fails clearly until M5 ships |
 | binary_parameters | yes / no | no | binary bytes require verified target type/format; no unconditional bytea assignment |
 | disable_prepared_binary_result | yes / no | no | compatibility option; text/binary must preserve values/metadata |
@@ -174,7 +174,7 @@ Normalize driver keys by ASCII lowercase and underscore removal; aliases are exp
 The following are equivalent including TLS policy:
 
 ```text
-kingbase://u:p@h:54321/db?compatibility_mode=MYSQL&SSLMode=VERIFY-FULL
+kingbase://u:p@h:54321/db?compatibilityMode=MYSQL&SSLMode=VERIFY-FULL
 kingbase://u:p@h:54321/db?COMPATIBILITYMODE=mysql&sslmode=verify-full
 kingbase://u:p@h:54321/db?compatibleMode=MySql&sslmode=verify-full
 kingbase://u:p@h:54321/db?mode=mysql&sslmode=verify-full

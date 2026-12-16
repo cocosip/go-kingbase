@@ -42,8 +42,9 @@ if err := db.QueryRowContext(ctx, `SELECT $1::pg_catalog.text`, "kingbase").Scan
 
 Both DSN shapes are accepted: `key=value` pairs and a `postgres://`-style URL. Parameter names are
 case-insensitive and ignore underscores, so `connect_timeout` and `connectTimeout` are the same
-parameter. This document writes the lowercase snake_case form, which is also the lib/pq spelling
-where a key exists; `compatibilityMode` and `compatibility_mode` therefore describe one key.
+parameter. This document writes the lowercase snake_case form where a key exists, except the
+compatibility-mode key, which uses the OceanBase-compatible `compatibilityMode` spelling;
+`compatibility_mode` and `compatibleMode` therefore describe the same key.
 
 `sslmode` defaults to `require`, matching a TLS-first posture: connecting to a listener that offers
 no TLS fails until you pass `sslmode=disable`. The driver never falls back from TLS to plaintext.
@@ -57,7 +58,7 @@ no TLS fails until you pass `sslmode=disable`. The driver never falls back from 
 | `user` | user name | — | |
 | `password` | password | — | never written to diagnostics |
 | `dbname` | database name | — | |
-| `compatibility_mode` | `auto`, `pg`, `oracle`, `mysql`, `sqlserver` | `auto` | aliases: `compatible_mode`, `mode`, `database_mode`; never changes the server mode |
+| `compatibilityMode` | `auto`, `pg`, `oracle`, `mysql`, `sqlserver` | `auto` | OceanBase-compatible canonical spelling; aliases: `compatibility_mode`, `compatibleMode`, `mode`, `database_mode`; never changes the server mode |
 | `wire_protocol` | `pg`, `mysql` | `pg` | `mysql` is rejected until a native MySQL backend ships |
 | `sslmode` | `disable`, `require`, `verify-ca`, `verify-full` | `require` | no downgrade, ever; `verify-ca` needs `sslrootcert`, `verify-full` also checks the host name |
 | `sslrootcert` | path | — | existing root certificate; missing file is an error |
@@ -128,7 +129,7 @@ must be requested explicitly with `kingbase.SSLDisable`.
 
 ## Compatibility modes
 
-`compatibility_mode` declares the client semantics you want and is validated against the server's
+`compatibilityMode` declares the client semantics you want and is validated against the server's
 reported mode; a conflict fails the connection instead of silently rewriting statements.
 
 - `auto` (default) discovers the mode from server evidence.
@@ -317,7 +318,7 @@ that is not there.
 | Transport / protocol | All four modes answer the Kingbase PG-derived protocol; no native MySQL endpoint, no TDS endpoint | `wire_protocol=pg` only. `wire_protocol=mysql` is rejected before a port is dialled; MySQL/TDS clients cannot connect to 54322/54324 |
 | TLS | No TLS listener; every port rejects `sslmode=require` | Use `sslmode=disable` on this deployment. TLS trust policy is implemented and offline-proven, but no live TLS evidence exists (V8/O8), and there is no plaintext fallback |
 | Authentication | `sys_hba.conf` enables `scram-sha-256` only | Connections authenticate with SCRAM. Cleartext/MD5/SM3 are implemented and replayed offline, but stay unproven live because the deployment does not enable them |
-| Compatibility mode | `database_mode` is fixed at `initdb -m` and read-only at runtime; four modes means four instances/ports | `compatibility_mode` is a client declaration validated against the server report, never a mode switch. Ports 54321/54322/54323/54324 serve oracle/mysql/pg/sqlserver |
+| Compatibility mode | `database_mode` is fixed at `initdb -m` and read-only at runtime; four modes means four instances/ports | `compatibilityMode` is a client declaration validated against the server report, never a mode switch. Ports 54321/54322/54323/54324 serve oracle/mysql/pg/sqlserver |
 | SQL Server mode | T-SQL subset: `IDENTITY`, `TOP`, `ISNULL`, `LEN`, `NVARCHAR` work; `GETDATE()`/`{fn now()}` and parts of the date-function set do not; bare `COMMIT`/`ROLLBACK` are rejected; the PG `ARRAY[]` literal is rejected; a `timestamp` column is `rowversion` | The mode profile renders `BEGIN/COMMIT/ROLLBACK TRANSACTION`, keeps `sql.Out` refused as an unverified form, and reports the array rejection from the server. Full T-SQL needs the separate V9R4 SQL Server distribution |
 | MySQL mode | `\|\|` is logical OR, not concatenation; `@@variable` is not supported | Write `concat()` for string concatenation and `version()`/`current_setting()` instead of `@@` variables; the driver does not translate either because that would rewrite caller SQL |
 | PG mode | The `sys_*` catalog views (for example `sys_user`) do not exist; use `pg_catalog` | The driver's catalog, identity and generated-ID queries are qualified `pg_catalog` queries, so metadata capture works in this mode |
@@ -338,7 +339,7 @@ scoped to the released PG-wire target: a `defer` row is an explicit non-promise,
 |---|---|---|
 | `sql.Open("kingbase", dsn)` and blank import registration | keep | The driver name remains `kingbase`; the module registers it in `init`. |
 | `host`, `port`, `user`, `password`, `dbname` | keep | DSN, URL and environment forms normalize through `ParseConfig`; the database key is `dbname` (the libpq and vendor spelling, not `database`), and the conventional port is only a default. |
-| `compatibility_mode` / `compatible_mode` / `mode` / `database_mode` | keep | Aliases declare client semantics only; verified server evidence wins and a conflict fails at connect. |
+| `compatibilityMode` / `compatibility_mode` / `compatibleMode` / `mode` / `database_mode` | keep | Aliases declare client semantics only; verified server evidence wins and a conflict fails at connect. |
 | `wire_protocol` | keep | `pg` is the supported transport; `mysql` fails clearly until M5 ships. There is no auto value. |
 | `sslmode`, certificate paths | keep | `require`, `verify-ca`, `verify-full`, `disable`; missing trust material is an error, never a plaintext fallback. |
 | `binary_parameters` | keep | Applies to server-prepared parameters and verified explicit `$n::pg_catalog.type` targets; raw bytes without a target stay text only while valid UTF-8 without a NUL or backslash, otherwise use the binary parameter format with server inference. |

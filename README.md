@@ -36,12 +36,33 @@ scope and acceptance:
 - [Capability matrix](docs/go-driver-capabilities.md)
 - [Development plan and progress](docs/go-driver-development.md) (includes the live acceptance record)
 
+## DSN configuration
+
+`sql.Open("kingbase", dsn)` accepts libpq `key=value` strings and URL form (`kingbase://` or
+`postgres://`):
+
+```go
+db, err := sql.Open("kingbase",
+    "kingbase://app:password@127.0.0.1:54321/app?compatibilityMode=auto&sslmode=disable")
+```
+
+- `compatibilityMode` defaults to `auto`, which discovers the server's mode. An explicit value
+  (`pg`, `oracle`, `mysql` or `sqlserver`) must match the server report.
+- `sslmode` defaults to `require`; pass `sslmode=disable` only for a plaintext listener.
+- Parameter names are case-insensitive and ignore underscores
+  (`compatibility_mode`, `compatibleMode`, `mode` and `database_mode` are aliases of
+  `compatibilityMode`). Unknown parameters fail at `sql.Open`.
+- The full parameter table with values, defaults and notes, the `KINGBASE_*` environment fallback,
+  programmatic `Config`/`NewConnector` usage and examples are in the
+  [usage and configuration guide](docs/go-driver-usage.md#configuration).
+
 ## Contract notes
 
 - PG-wire V9 profiles are the first-release target. V8 and the native MySQL
   transport are separate, later acceptance scopes.
-- `compatibility_mode` declares client semantics and is validated against the
-  server; it never changes the server mode. The type catalog is read from the
+- `compatibilityMode` (alias `compatibility_mode`) defaults to `auto`, which discovers
+  the mode from the server's `database_mode` report; an explicit value declares client
+  semantics and is validated against the server, and never changes the server mode. The type catalog is read from the
   server at connect time; there is no user-selected product version and no
   built-in OID table.
 - No automatic protocol/port fallback, no reconnect across protocols, no

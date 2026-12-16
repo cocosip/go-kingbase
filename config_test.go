@@ -105,6 +105,7 @@ func TestParseConfigEquivalentURLs(t *testing.T) {
 	equivalent := []string{
 		"kingbase://u:p@h:54321/db?compatibilityMode=MYSQL&SSLMode=VERIFY-FULL",
 		"kingbase://u:p@h:54321/db?COMPATIBILITYMODE=mysql&sslmode=verify-full",
+		"kingbase://u:p@h:54321/db?compatibility_mode=mysql&sslmode=verify-full",
 		"kingbase://u:p@h:54321/db?compatibleMode=MySql&sslmode=verify-full",
 		"kingbase://u:p@h:54321/db?mode=mysql&sslmode=verify-full",
 		"postgres://u:p@h:54321/db?mode=mysql&sslmode=verify-full",
