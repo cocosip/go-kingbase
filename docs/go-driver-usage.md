@@ -40,45 +40,116 @@ if err := db.QueryRowContext(ctx, `SELECT $1::pg_catalog.text`, "kingbase").Scan
 }
 ```
 
-Both DSN shapes are accepted: `key=value` pairs and a `postgres://`-style URL. Parameter names are
-case-insensitive and ignore underscores, so `connect_timeout` and `connectTimeout` are the same
-parameter. This document writes the lowercase snake_case form where a key exists, except the
-compatibility-mode key, which uses the OceanBase-compatible `compatibilityMode` spelling;
-`compatibility_mode` and `compatibleMode` therefore describe the same key.
-
-`sslmode` defaults to `require`, matching a TLS-first posture: connecting to a listener that offers
-no TLS fails until you pass `sslmode=disable`. The driver never falls back from TLS to plaintext.
-
 ## Configuration
 
-| Parameter | Values | Default | Notes |
-|---|---|---|---|
-| `host` | host name or IP list | `localhost` | `host=a,b` with `port=1,2` opts into the multi-host path |
-| `port` | port or port list | `54321` | a shorter port list repeats its last entry |
-| `user` | user name | — | |
-| `password` | password | — | never written to diagnostics |
-| `dbname` | database name | — | |
-| `compatibilityMode` | `auto`, `pg`, `oracle`, `mysql`, `sqlserver` | `auto` | OceanBase-compatible canonical spelling; aliases: `compatibility_mode`, `compatibleMode`, `mode`, `database_mode`; never changes the server mode |
-| `wire_protocol` | `pg`, `mysql` | `pg` | `mysql` is rejected until a native MySQL backend ships |
-| `sslmode` | `disable`, `require`, `verify-ca`, `verify-full` | `require` | no downgrade, ever; `verify-ca` needs `sslrootcert`, `verify-full` also checks the host name |
-| `sslrootcert` | path | — | existing root certificate; missing file is an error |
-| `sslcert`, `sslkey` | path | — | client certificate and key |
-| `connect_timeout` | seconds | none | bounds the whole initialization, not just the dial |
-| `application_name` | string | — | reported to the server |
-| `fallback_application_name` | string | — | used when `application_name` is empty |
-| `client_encoding` | `utf8` | `utf8` | only UTF8 is implemented, and it (with `DateStyle` and `standard_conforming_strings`) is verified against the server at connect |
-| `options` | startup options | — | passed as a startup parameter |
-| `search_path` | schema list | — | passed as a startup parameter |
-| `keepalives`, `keepalives_idle` | boolean, integer seconds | `keepalives=true` | TCP keepalive tuning; `keepalives_interval`/`keepalives_count` are rejected (F-105). `keepalives=true` with no `keepalives_idle` probes with the driver's default interval; `keepalives_idle=0` selects the same default and `keepalives=0` disables probing |
-| `target_session_attrs` | `any`, `read-write`, `read-only` | `any` | opt-in multi-host target selection |
-| `binary_parameters` | boolean | `false` | send parameters in binary form where the target type is known |
-| `disable_prepared_binary_result` | boolean | `false` | keep prepared results in text form |
-| `get_last_insert_id` | boolean | `false` | generated-ID capture in every compatibility mode; alias `get_auto_increment_id`. The captured column is a catalog-verified identity or sequence-generated integral column; a stored computed column is derived from the row and is not one. While enabled, an `INSERT` whose target has no verifiable generated column is rejected before it is sent, so the option is for workloads whose inserts do return an ID |
+`sql.Open("kingbase", dsn)` parses and validates the DSN before opening a physical connection.
+Two DSN shapes are accepted:
 
-Unknown parameters fail at `sql.Open` instead of being ignored. The same names can come from the
-environment with a `KINGBASE_` prefix (`KINGBASE_HOST`, `KINGBASE_PASSWORD`,
-`KINGBASE_SSLMODE`, …); an explicit DSN value always wins, and two aliases of one parameter that
-disagree are an error.
+- **URL:** `kingbase://user:password@host:54321/dbname?compatibilityMode=pg&sslmode=require`.
+  The `kingbase`, `postgres` and `postgresql` schemes are accepted. URL-escape credentials and
+  option values; a `+` in a query value is a literal plus, so write a space as `%20`.
+- **libpq `key=value`:** `host=db.example.com port=54321 user=app password='s3cret with space'
+  dbname=app sslmode=disable`. Pairs are whitespace-separated; single-quote a value or
+  backslash-escape characters to keep spaces or explicit empty strings.
+
+The examples above are placeholders. Build credential-bearing URLs with `url.UserPassword` (or
+a `Config`) rather than concatenating credentials by hand.
+
+Parameter names are case-insensitive and ignore underscores: `connect_timeout` and
+`connectTimeout` are the same key. The tables below use the lowercase snake_case spelling,
+except `compatibilityMode`, which keeps the OceanBase-compatible spelling; `compatibility_mode`,
+`compatibleMode`, `mode` and `database_mode` name the same key. Values keep their case and bytes
+except where an option lists enumerated or boolean values. Enumerated values are case-insensitive;
+booleans accept `yes`/`no`, `true`/`false`, `on`/`off` and `1`/`0` in either case. A value
+containing a NUL byte is rejected, and unknown parameters fail at `sql.Open` instead of being
+ignored.
+
+When a normalized key occurs more than once in one DSN, including through aliases, its last
+occurrence wins. In a URL, a query parameter also overrides the same field taken from the
+authority (`user`, `password`, `host`, `port` or `dbname`). `sql.Open` itself does not dial; a
+missing `user`, network, authentication and session-validation errors surface when the first
+physical connection is opened (for example by `PingContext`).
+
+### Parameter reference
+
+#### Connection and identity
+
+| Parameter | Values | Default | Use |
+|---|---|---|---|
+| `user` | user name | none | Required for a physical connection. Case and characters are preserved; quote it in the `key=value` form or percent-encode it in a URL. |
+| `password` | password | empty | May be empty when the server accepts that identity. An explicit empty value still blocks `KINGBASE_PASSWORD` fallback. It is never written to driver diagnostics. |
+| `dbname` | database name | `user` | Database to select. The key is `dbname`; there is no `database` alias. An omitted or empty value falls back to `user`. |
+| `host` | host name or IP, or a comma-separated host list | `localhost` | A list is paired in order with `port`; omit it to use `localhost`. A single absolute Unix-socket directory (for example `/var/run/kingbase`) is accepted on non-Windows platforms and uses `<host>/.s.PGSQL.<port>`; it cannot be combined with other hosts or TLS material and requires `sslmode=disable` or no explicit `sslmode`. Unix-socket hosts are rejected on Windows. |
+| `port` | `1`-`65535`, or a comma-separated port list | `54321` | With a host list, a shorter port list repeats its last entry for the remaining hosts; a port list longer than the host list is rejected. In a URL host list, every host must carry a port or none may. |
+
+#### Mode, transport and TLS
+
+| Parameter | Values | Default | Use |
+|---|---|---|---|
+| `compatibilityMode` | `auto`, `pg`, `oracle`, `mysql`, `sqlserver` | `auto` | Declares the client semantics. `auto` discovers the mode from authoritative server evidence; an explicit value is pinned and must match the server report or connect fails. It never changes the server mode. Aliases: `compatibility_mode`, `compatibleMode`, `mode`, `database_mode`. |
+| `wire_protocol` | `pg`, `mysql` | `pg` | Selects the transport independently of the compatibility mode. `pg` is the only implemented transport; `mysql` is rejected before a socket is opened until a native MySQL backend ships. There is no `auto` value. |
+| `sslmode` | `disable`, `require`, `verify-ca`, `verify-full` | `require` on TCP; `disable` for a Unix-socket host | Selects the TLS trust policy described below. A requested TLS mode never falls back to plaintext. |
+| `sslrootcert` | path to a PEM CA bundle | unset | Loaded at connect; an unreadable file or a file with no certificates is an error. Optional chain verification for `require`, required for `verify-ca`, and the trust anchors for `verify-full` (system roots are used when omitted). |
+| `sslcert` | path to a PEM client certificate chain | unset | Must be configured together with `sslkey`; is not valid with `sslmode=disable` or a Unix socket. Loaded at connect. |
+| `sslkey` | path to the client private key | unset | Must be configured together with `sslcert`. On POSIX systems the key file must not be group- or other-accessible; on Windows file ACLs remain the operator's responsibility. |
+
+TLS trust policy in detail:
+
+- `disable` connects in plaintext. Supplying `sslrootcert`, `sslcert` or `sslkey` with it is an
+  error rather than silently ignored.
+- `require` performs TLS and fails if the listener does not offer TLS. Without `sslrootcert` it
+  validates neither the server certificate nor its host name; with `sslrootcert` it validates the
+  certificate chain but not the host name.
+- `verify-ca` requires `sslrootcert` and validates the certificate chain against it, without
+  checking the host name.
+- `verify-full` validates both the certificate chain and the host name (each endpoint's host
+  name in a host list). It uses `sslrootcert` when configured and the system root pool otherwise.
+
+#### Session and startup settings
+
+| Parameter | Values | Default | Use |
+|---|---|---|---|
+| `client_encoding` | `utf8`, `utf-8` | `utf8` | Only UTF8 is implemented; any other value is rejected before connecting. The driver sends UTF8 and verifies the session settings described below at connect. |
+| `application_name` | string | unset | Reported to the server as the startup `application_name`. An empty value is treated as unset and allows `fallback_application_name` to be used. |
+| `fallback_application_name` | string | unset | Stand-in `application_name` used only when `application_name` is empty; when both are empty, no application name is sent. It is not a connection-failure fallback. |
+| `options` | startup options string | unset | Forwarded verbatim as the startup parameter `options` when non-empty; the server interprets the option string. Quote it in `key=value` form or percent-encode it in a URL when it contains spaces. |
+| `search_path` | schema list | unset | Forwarded verbatim as the startup parameter `search_path` when non-empty. Commonly a comma-separated list of schemas; the server resolves the names. |
+
+#### Timeouts and TCP keepalive
+
+| Parameter | Values | Default | Use |
+|---|---|---|---|
+| `connect_timeout` | non-negative integer seconds | `0` (no DSN limit) | Bounds the complete initialization of one physical connection: DNS, dial, TLS, authentication, session checks and catalog load. All candidate hosts share one budget. An earlier caller context deadline wins. It does not limit commands after connect. Write `10` for ten seconds, not `10s`. |
+| `keepalives` | boolean | `true` | Enables TCP keepalive probes on the connection's `net.Dialer`; `false` (or `0`) disables them. |
+| `keepalives_idle` | non-negative integer seconds | `0` (Go dialer default) | Idle time before keepalive probes while `keepalives` is enabled. `0` selects the dialer's default interval; a negative value is rejected. It has no effect when keepalives are disabled. |
+
+`keepalives_interval` and `keepalives_count` are recognised parameter names but are rejected as
+unsupported by this driver (F-105), not ignored.
+
+#### Target selection
+
+| Parameter | Values | Default | Use |
+|---|---|---|---|
+| `target_session_attrs` | `any`, `read-write`, `read-only` | `any` | Opt-in per-candidate check after authentication using `SHOW transaction_read_only`. `any` performs no check; `read-write` requires a writable session (`transaction_read_only=off`); `read-only` requires a read-only session (`on`). An unrecognised report or a mismatch rejects that candidate, and the next host in the list is tried under the same `connect_timeout` budget. `primary`, `standby` and `prefer-standby` are rejected as unsupported until live cluster evidence exists. |
+
+#### Statement parameters and generated IDs
+
+| Parameter | Values | Default | Use |
+|---|---|---|---|
+| `binary_parameters` | boolean | `false` | Requests binary parameter format only where the target type has a verified binary layout: server-prepared parameter OIDs and verified explicit `$n::pg_catalog.type` targets. Other parameters stay text, and each parameter carries its own format. Untargeted `[]byte` values follow the text/binary rule in [Values, types and arrays](#values-types-and-arrays). |
+| `disable_prepared_binary_result` | boolean | `false` | When `true`, prepared statements request text results for every column. When `false`, prepared-result columns whose binary layout is verified are requested in binary and the rest stay text. |
+| `get_last_insert_id` | boolean | `false` | Enables generated-ID capture in every compatibility mode; alias `get_auto_increment_id`. The captured column is a catalog-verified identity or sequence-generated integral column; a stored computed column is derived from the row and is not one. While enabled, an `INSERT` whose target has no verifiable generated column is rejected before it is sent, so the option is for workloads whose inserts do return an ID. |
+
+### Environment fallback
+
+The same parameter names can come from the environment with a `KINGBASE_` prefix
+(`KINGBASE_HOST`, `KINGBASE_PASSWORD`, `KINGBASE_SSLMODE`, …). Environment values fill only
+parameters the DSN did not set: an explicit DSN value always wins, including an explicitly empty
+password. Values from the environment go through the same validation as DSN values, errors name
+the variable, and two aliases of one parameter with disagreeing values are an error. Unknown
+`KINGBASE_*` variables are ignored; libpq `PG*` variables are not read.
+
+### Session validation
 
 Three session settings the text decoders and literal lexer depend on are verified at connect: the
 driver sends `client_encoding=UTF8` and `DateStyle=ISO` and requires the server to report both plus

@@ -38,23 +38,48 @@ scope and acceptance:
 
 ## DSN configuration
 
-`sql.Open("kingbase", dsn)` accepts libpq `key=value` strings and URL form (`kingbase://` or
-`postgres://`):
+`sql.Open("kingbase", dsn)` accepts URL and libpq `key=value` DSNs:
 
 ```go
 db, err := sql.Open("kingbase",
-    "kingbase://app:password@127.0.0.1:54321/app?compatibilityMode=auto&sslmode=disable")
+    "kingbase://app:s3cret@127.0.0.1:54321/app?compatibilityMode=auto&sslmode=disable")
+// or:
+db, err = sql.Open("kingbase",
+    "host=127.0.0.1 port=54321 user=app password='s3cret with space' dbname=app sslmode=disable")
 ```
 
-- `compatibilityMode` defaults to `auto`, which discovers the server's mode. An explicit value
-  (`pg`, `oracle`, `mysql` or `sqlserver`) must match the server report.
-- `sslmode` defaults to `require`; pass `sslmode=disable` only for a plaintext listener.
-- Parameter names are case-insensitive and ignore underscores
-  (`compatibility_mode`, `compatibleMode`, `mode` and `database_mode` are aliases of
-  `compatibilityMode`). Unknown parameters fail at `sql.Open`.
-- The full parameter table with values, defaults and notes, the `KINGBASE_*` environment fallback,
-  programmatic `Config`/`NewConnector` usage and examples are in the
-  [usage and configuration guide](docs/go-driver-usage.md#configuration).
+The values are placeholders. URL-escape credentials and option values (`%40` represents `@`;
+write a space as `%20`, because a `+` stays a literal plus); `kingbase`, `postgres` and
+`postgresql` schemes are accepted. In `key=value` form, quote a value or backslash-escape
+characters to keep spaces or explicit empty strings. Prefer environment-supplied credentials or
+a programmatic `Config` over embedding credentials in source.
+
+- Parameter names are case-insensitive and ignore underscores (`connect_timeout` and
+  `connectTimeout` are the same key). `compatibilityMode` defaults to `auto` (aliases:
+  `compatibility_mode`, `compatibleMode`, `mode`, `database_mode`); an explicit value must agree
+  with the server report and never changes the server mode.
+- `host` defaults to `localhost`, `port` to `54321`, `user` is required for a physical
+  connection, and `dbname` (not `database`) defaults to `user`. `wire_protocol` defaults to `pg`;
+  only `pg` is implemented, and `mysql` is rejected before dialling.
+- `sslmode` defaults to `require` and never falls back to plaintext; pass `sslmode=disable` only
+  for a plaintext listener. `verify-ca` requires `sslrootcert`, and `verify-full` also validates
+  the host name.
+- Unknown parameters fail at `sql.Open`. In one DSN a repeated normalized key (including aliases)
+  uses its last occurrence, and URL query parameters override the same authority field.
+
+| Area | DSN options |
+|---|---|
+| Connection | `host`, `port`, `user`, `password`, `dbname` |
+| Mode and TLS | `compatibilityMode`, `wire_protocol`, `sslmode`, `sslrootcert`, `sslcert`, `sslkey` |
+| Session | `client_encoding`, `application_name`, `fallback_application_name`, `options`, `search_path` |
+| Timeouts and TCP | `connect_timeout`, `keepalives`, `keepalives_idle` |
+| Target selection | `target_session_attrs` (used with `host`/`port` lists) |
+| Statements and IDs | `binary_parameters`, `disable_prepared_binary_result`, `get_last_insert_id` (alias `get_auto_increment_id`) |
+
+The [usage and configuration guide](docs/go-driver-usage.md#configuration) has the complete
+[parameter reference](docs/go-driver-usage.md#parameter-reference) with accepted values, defaults
+and behaviour for every option, TLS trust policies, multi-host pairing, the `KINGBASE_*`
+environment fallback and programmatic `Config`/`NewConnector` usage.
 
 ## Contract notes
 
