@@ -36,6 +36,8 @@ scope and acceptance:
 - [Capability matrix](docs/go-driver-capabilities.md)
 - [Development plan and progress](docs/go-driver-development.md) (includes the live acceptance record)
 
+Release history is recorded in [CHANGELOG.md](CHANGELOG.md).
+
 ## DSN configuration
 
 `sql.Open("kingbase", dsn)` accepts URL and libpq `key=value` DSNs:
