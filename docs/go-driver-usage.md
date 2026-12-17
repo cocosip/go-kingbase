@@ -335,6 +335,8 @@ err = listener.Close()
 metadata, err := kingbase.ConnectionMetadata(conn)   // conn is a pinned *sql.Conn
 ```
 
+The driver retains the context passed to `BeginTx` and uses it for COMMIT, so cancellation or deadline expiry interrupts a COMMIT already in progress and retires the connection because a sent COMMIT then has an uncertain outcome. A direct driver `Commit` with an already-canceled context sends no COMMIT and retires that connection; through `database/sql`, `Tx.Commit` itself returns the context error before calling the driver, and the package's cancellation rollback handles cleanup. The driver `Rollback` still attempts server cleanup when its transaction context is already canceled; a transport failure or a completion that leaves the session non-idle retires the connection.
+
 Before a pooled connection is handed to the next user, the driver resets the session state it can
 see was created: an open or failed transaction is rolled back, and a statement that changed
 session state (`SET`/`RESET`, `LISTEN`/`UNLISTEN`, cursors, temporary tables, the session-scoped

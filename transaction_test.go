@@ -7,7 +7,9 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/cocosip/go-kingbase/internal/testpeer"
 	"github.com/cocosip/go-kingbase/internal/wire"
@@ -100,6 +102,140 @@ func TestBeginCommit(t *testing.T) {
 	_ = physical.Close()
 }
 
+// TestCommitHonorsTransactionContext proves the context supplied to BeginTx
+// bounds COMMIT even though database/sql's driver.Tx.Commit has no context
+// parameter: cancellation aborts the blocked commit and retires the session.
+func TestCommitHonorsTransactionContext(t *testing.T) {
+	cancelled := make(chan struct{})
+	commitSeen := make(chan struct{})
+	var cancelOnce sync.Once
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		payload, ok := expectMessage(peer, wire.MsgQuery)
+		if !ok {
+			return
+		}
+		if sql, err := wire.DecodeQuery(payload); err != nil || sql != testBeginSQL {
+			peer.Errorf("BEGIN statement = %q, err %v", sql, err)
+			return
+		}
+		if err := peer.CommandComplete(testBeginSQL); err != nil {
+			peer.Errorf("CommandComplete: %v", err)
+			return
+		}
+		if err := peer.ReadyForQuery(wire.StatusInTransaction); err != nil {
+			peer.Errorf("ReadyForQuery: %v", err)
+			return
+		}
+		payload, ok = expectMessage(peer, wire.MsgQuery)
+		if !ok {
+			return
+		}
+		if sql, err := wire.DecodeQuery(payload); err != nil || sql != "COMMIT" {
+			peer.Errorf("COMMIT statement = %q, err %v", sql, err)
+			return
+		}
+		close(commitSeen)
+		select {
+		case <-cancelled:
+			_ = peer.ErrorResponse(
+				wire.ErrorField{Code: wire.ErrorSeverity, Value: "ERROR"},
+				wire.ErrorField{Code: wire.ErrorCode, Value: "57014"},
+				wire.ErrorField{Code: wire.ErrorMessage, Value: "canceling statement due to user request"},
+			)
+			_ = peer.ReadyForQuery(wire.StatusIdle)
+		case <-time.After(3 * time.Second):
+			peer.Errorf("no cancel request arrived for COMMIT")
+		}
+		waitTerminate(peer)
+	})
+	srv.OnCancel(func(_, _ uint32) {
+		cancelOnce.Do(func() { close(cancelled) })
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	txn, err := physical.BeginTx(ctx, driver.TxOptions{})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- txn.Commit() }()
+	select {
+	case <-commitSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("peer never received COMMIT")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("cancelled COMMIT succeeded")
+		}
+		var serverErr *Error
+		if !errors.As(err, &serverErr) || serverErr.Code != "57014" {
+			t.Fatalf("Commit error = %v, want cancel SQLSTATE 57014", err)
+		}
+	case <-time.After(cancelSyncTimeout + time.Second):
+		t.Fatal("Commit ignored the transaction context cancellation")
+	}
+	if physical.netConn != nil {
+		t.Error("connection was not retired after a cancelled COMMIT")
+	}
+	_ = physical.Close()
+}
+
+// TestCommitWithCanceledContextRetiresWithoutSending proves an already-canceled
+// transaction context refuses to send COMMIT at all and retires the session.
+func TestCommitWithCanceledContextRetiresWithoutSending(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		payload, ok := expectMessage(peer, wire.MsgQuery)
+		if !ok {
+			return
+		}
+		if sql, err := wire.DecodeQuery(payload); err != nil || sql != testBeginSQL {
+			peer.Errorf("BEGIN statement = %q, err %v", sql, err)
+			return
+		}
+		if err := peer.CommandComplete(testBeginSQL); err != nil {
+			peer.Errorf("CommandComplete: %v", err)
+			return
+		}
+		if err := peer.ReadyForQuery(wire.StatusInTransaction); err != nil {
+			peer.Errorf("ReadyForQuery: %v", err)
+			return
+		}
+		// Any COMMIT from the client arrives here; a correct client retires the
+		// socket without sending one.
+		waitTerminate(peer)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	txn, err := physical.BeginTx(ctx, driver.TxOptions{})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	cancel()
+	if err := txn.Commit(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Commit error = %v, want context.Canceled", err)
+	}
+	if physical.netConn != nil {
+		t.Error("connection was not retired after a canceled context commit")
+	}
+	_ = physical.Close()
+}
+
 // TestCommitRolledBackTransactionReportsError covers the server's answer to a
 // COMMIT inside an aborted transaction: the completion tag is ROLLBACK, so the
 // caller must learn that nothing was committed instead of seeing success.
@@ -129,6 +265,29 @@ func TestBeginRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginTx: %v", err)
 	}
+	if err := txn.Rollback(); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	if physical.txStatus != wire.StatusIdle {
+		t.Errorf("txStatus = %q after rollback, want idle", physical.txStatus)
+	}
+	_ = physical.Close()
+}
+
+// TestRollbackAfterCanceledContextStillRollsBack keeps detached cleanup: a
+// context cancellation must not make driver.Tx.Rollback skip the server abort.
+func TestRollbackAfterCanceledContextStillRollsBack(t *testing.T) {
+	srv := startTransactionPeer(t, testBeginSQL, "ROLLBACK")
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	txn, err := physical.BeginTx(ctx, driver.TxOptions{})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	cancel()
 	if err := txn.Rollback(); err != nil {
 		t.Fatalf("Rollback: %v", err)
 	}
@@ -210,7 +369,7 @@ func TestBeginWhileActiveRejected(t *testing.T) {
 
 func TestCommitOnRetiredConnection(t *testing.T) {
 	physical := &conn{}
-	if err := physical.finishTransaction("COMMIT"); !errors.Is(err, driver.ErrBadConn) {
+	if err := physical.finishTransaction(context.Background(), "COMMIT"); !errors.Is(err, driver.ErrBadConn) {
 		t.Fatalf("Commit error = %v, want driver.ErrBadConn", err)
 	}
 }

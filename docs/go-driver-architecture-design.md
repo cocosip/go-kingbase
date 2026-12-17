@@ -1,7 +1,7 @@
 # KingbaseES Go Driver — Architecture Design
 
 > Status: corrected requirements and interface contract; the initial PG-wire scope is implemented, M0–M4 are complete and one operator four-instance profile is **accepted (scope-limited)**; its exact build and driver revision live in the acceptance artifacts, not in this contract
-> Date: 2026-11-24 (status line refreshed 2026-12-14)
+> Date: 2026-11-24 (status line refreshed 2026-12-17)
 > Companion documents: [Usage and Configuration](go-driver-usage.md) · [Capability Matrix](go-driver-capabilities.md) · [Development Plan and Progress](go-driver-development.md)
 > Premise: an independent implementation, with no vendor implementation copied. Source inspection has informed this specification, so it is not evidence of a formal clean-room process. Vendor source and generated OID lists are research evidence, not live-server acceptance.
 > Implementation: the scaffold, connection/query/catalog/mode layers and the M4 quality items are committed and pass the offline suite ([progress tracker](go-driver-development.md)); the profile acceptance with its scope limits is recorded in the [live acceptance record](go-driver-development.md#94-accepted-profile-operator-four-mode-run-2026-11-26), and live TLS acceptance is deferred by operator decision (O8).
@@ -362,6 +362,8 @@ Local prepared handles are re-parsed on next use when a caller's `DEALLOCATE ALL
 ### 10.2 Transactions and cancellation
 
 LevelDefault leaves server policy unchanged. Map the four accepted explicit isolation levels and reject others before BEGIN. Honour TxOptions.ReadOnly=true using a verified read-only transaction or return unsupported, never a writable substitute. READ UNCOMMITTED promotion is recorded per profile, not assumed for all Kingbase releases. Commit/Rollback ends the Tx; no reuse. Savepoint SQL is possible but no extra standard-library savepoint API is implied.
+
+The context supplied to BeginTx bounds COMMIT as well as ordinary commands even though database/sql's driver.Tx.Commit has no context parameter: the driver retains that transaction context, interrupts a blocked COMMIT when it is canceled or reaches its deadline, and retires the session because the durable outcome is then uncertain. An already-canceled context refuses to send COMMIT and retires the session. Rollback uses the transaction context while it is live; if it is already canceled, cleanup detaches from that cancellation so the server can still abort the open transaction instead of leaving it for the next borrower.
 
 PG CancelRequest uses a separate backend-key channel. Observe completion/EOF within a bounded budget and synchronize the original channel through Error/ReadyForQuery before reuse. A successful write alone is not a cancel barrier. Cancel/completion races must not hit the next borrower. If either barrier is uncertain, retire the target session and return context/execution uncertainty without ErrBadConn matching after possible execution.
 

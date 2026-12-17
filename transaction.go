@@ -37,7 +37,7 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 		c.retire()
 		return nil, fmt.Errorf("kingbase: server did not enter a transaction")
 	}
-	return &tx{conn: c}, nil
+	return &tx{conn: c, ctx: ctx}, nil
 }
 
 // beginStatement renders the BEGIN statement for the requested options.
@@ -70,6 +70,7 @@ func beginStatement(mode CompatibilityMode, opts driver.TxOptions) (string, erro
 
 type tx struct {
 	conn *conn
+	ctx  context.Context
 }
 
 var _ driver.Tx = (*tx)(nil)
@@ -84,23 +85,35 @@ func transactionVerb(mode CompatibilityMode, verb string) string {
 	return verb
 }
 
-// Commit commits the transaction. A retired connection is reported as
-// ErrBadConn without replaying the COMMIT, since no statement was attempted.
+// Commit commits the transaction under the context supplied to BeginTx. A
+// retired connection is reported as ErrBadConn without replaying the COMMIT,
+// since no statement was attempted. If the context is canceled before COMMIT
+// is sent, no commit is attempted; if it fails after a send, the session is
+// retired and the durable outcome is reported as uncertain.
 func (t *tx) Commit() error {
-	return t.conn.finishTransaction(transactionVerb(t.conn.mode, "COMMIT"))
+	return t.conn.finishTransaction(t.ctx, transactionVerb(t.conn.mode, "COMMIT"))
 }
 
-// Rollback rolls the transaction back.
+// Rollback rolls the transaction back. When the transaction context has
+// already been canceled, cleanup is detached so the server can still abort the
+// open transaction instead of leaving it for the next borrower.
 func (t *tx) Rollback() error {
-	return t.conn.finishTransaction(transactionVerb(t.conn.mode, "ROLLBACK"))
+	ctx := t.ctx
+	if ctx.Err() != nil {
+		ctx = context.WithoutCancel(ctx)
+	}
+	return t.conn.finishTransaction(ctx, transactionVerb(t.conn.mode, "ROLLBACK"))
 }
 
-func (c *conn) finishTransaction(command string) error {
+func (c *conn) finishTransaction(ctx context.Context, command string) error {
 	if c.netConn == nil {
 		return driver.ErrBadConn
 	}
-	commandResult, err := c.ExecContext(context.Background(), command, nil)
+	commandResult, err := c.ExecContext(ctx, command, nil)
 	if err != nil {
+		if ctx.Err() != nil {
+			c.retire()
+		}
 		return err
 	}
 	if c.txStatus != wire.StatusIdle {

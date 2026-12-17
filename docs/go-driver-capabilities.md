@@ -1,7 +1,7 @@
 # KingbaseES Go Driver — Capability Matrix
 
 > Status: initial PG-wire scope implemented and tested offline; one operator four-mode deployment is **accepted (scope-limited)**; the exact build and driver revision of that run live in the acceptance artifacts, not in this matrix; live TLS acceptance is deferred by operator decision (O8)
-> Date: 2026-12-14 (feature rows and the test-gap pointer refreshed; TLS deferral recorded 2026-11-26)
+> Date: 2026-12-17 (F-701 transaction-context notes refreshed; TLS deferral recorded 2026-11-26)
 > Companion documents: [Usage and Configuration](go-driver-usage.md) · [Architecture Design](go-driver-architecture-design.md) · [Development Plan and Progress](go-driver-development.md)
 
 ## Reading Guide
@@ -114,7 +114,7 @@ DSN parsing, bounded PG-wire framing, a scripted offline peer, the startup excha
 
 | ID | Capability | Priority | Verification | Notes | Impl | Offline | Live |
 |---|---|---|---|---|---|---|---|
-| F-701 | TxOptions and transaction lifecycle | P0 | both | LevelDefault, four explicit levels, unsupported error, ReadOnly, commit/rollback/cancel recovery; SQLServer mode uses BEGIN/COMMIT/ROLLBACK TRANSACTION because the live listener rejects the bare verbs | done | done | accepted |
+| F-701 | TxOptions and transaction lifecycle | P0 | both | LevelDefault, four explicit levels, unsupported error, ReadOnly, commit/rollback/cancel recovery; SQLServer mode uses BEGIN/COMMIT/ROLLBACK TRANSACTION because the live listener rejects the bare verbs. The driver transaction retains the BeginTx context and bounds COMMIT with it: cancellation interrupts a blocked commit and retires the session, direct driver Commit with an already-canceled context sends no COMMIT, and Rollback detaches only when its context is already canceled so server cleanup still runs (`TestCommitHonorsTransactionContext`, `TestCommitWithCanceledContextRetiresWithoutSending`, `TestRollbackAfterCanceledContextStillRollsBack`). Context-cancelled COMMIT is offline-proven; the recorded live transaction acceptance predates that path | done | done | accepted |
 | F-702 | CopyIn/CopyInSchema text import | P1 | both | Statement-string helpers; Tx.Prepare/Exec/flush/Close; identifiers, NULL/escaping, completion/trailing errors; a `[]byte` value is rejected because the text framing cannot distinguish a literal from a bytea escape; a server-detected error leaves the synchronized connection for the caller's rollback | done | done | accepted |
 | F-703 | LISTEN/NOTIFY | P2 | both | Async parsing; bounded 256-message queue, overflow gap/reconnect, no replay, nil gap marker | done | done | accepted |
 | F-704 | NOTICE/WARNING callbacks | P2 | both | Default discard; no stderr, same-connection reentrancy forbidden | done | done | accepted |
