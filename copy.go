@@ -1327,6 +1327,13 @@ func (ci *copyIn) ExecContext(ctx context.Context, args []driver.NamedValue) (dr
 		// The COPY statement (and possibly earlier rows) already reached the
 		// server, so a retry could duplicate data; report the uncertainty
 		// instead of the retry-safe driver.ErrBadConn.
+		if ci.done != nil {
+			if err := ci.complete(); err != nil {
+				return nil, err
+			}
+		} else if err := ci.resultError(); err != nil {
+			return nil, err
+		}
 		return nil, uncertain(errCopyInBroken)
 	}
 	if err := ctx.Err(); err != nil {
@@ -1334,8 +1341,7 @@ func (ci *copyIn) ExecContext(ctx context.Context, args []driver.NamedValue) (dr
 	}
 	if ci.doneClosed() {
 		// The server already ended the stream; never write CopyData afterwards.
-		_ = ci.complete()
-		if err := ci.resultError(); err != nil {
+		if err := ci.complete(); err != nil {
 			return nil, err
 		}
 		return nil, errCopyInClosed

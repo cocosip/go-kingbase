@@ -7,7 +7,7 @@ contract and the only source of status; this file says how to work, never what i
 
 - A `database/sql` driver for KingbaseES, implemented independently. Module
   `github.com/cocosip/go-kingbase`, package `kingbase`, driver name `kingbase`.
-- Go 1.26.0 module baseline; **standard library only** for the driver core. Do not add
+- Go 1.27.0 module baseline; **standard library only** for the driver core. Do not add
   dependencies without a recorded decision in the development plan.
 - PG wire is the transport for the first-release scope. Other transports and compatibility
   products enter scope only through the documents, never by accident.

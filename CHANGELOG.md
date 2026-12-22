@@ -4,6 +4,36 @@ Notable changes to `github.com/cocosip/go-kingbase`. Releases are git tags on
 the module root, so a consumer pins one with `go get
 github.com/cocosip/go-kingbase@<version>`.
 
+## v0.3.0 — 2026-12-22
+
+### Fixed
+
+- **COPY completion errors are no longer masked by stream-state errors.** When
+  the completion reader observed a malformed or missing completion, an invalid
+  `ReadyForQuery` status, or the server ending the stream before the next row
+  call, that call could return "COPY stream already failed" or "COPY statement
+  is closed" instead of the recorded completion error. It now waits for and
+  reports the completion result (including retiring the connection). Covered by
+  `TestCopyCovReadResultFailures` under `-race`, including repeated runs.
+
+### Changed
+
+- **Go baseline raised to 1.27.0.** `go.mod` now declares `go 1.27.0`, CI and
+  CodeQL install Go 1.27.x, and the README, architecture and capability matrix
+  record the new baseline. The module remains standard-library only, so
+  `go get -t -u` and `go mod tidy` leave no external requirements or `go.sum`.
+- **Windows arm64 CI runner removed.** The hosted `windows-11-arm` job is gone;
+  arm64 CI coverage remains on Linux (`ubuntu-24.04-arm`), beside the
+  `ubuntu-latest`, `windows-latest` and `macos-latest` jobs. The six release
+  cross-compile targets are unchanged.
+
+### Documentation
+
+- **Release history and status docs.** The changelog records the release
+  history back to `v0.1.0` and is linked from the README; the README now names
+  the `v0.3` release series, and the architecture and capability document dates
+  are refreshed for the 1.27.0 baseline.
+
 ## v0.2.1 — 2026-12-17
 
 ### Fixed

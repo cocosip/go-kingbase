@@ -7,14 +7,14 @@ A `database/sql` driver for KingbaseES, implemented independently in Go.
 | Module | `github.com/cocosip/go-kingbase` |
 | Package | `kingbase` |
 | Driver name | `kingbase` |
-| Go baseline | 1.26.0 |
+| Go baseline | 1.27.0 |
 | Platforms | linux, windows, darwin on amd64 and arm64 |
 | License | Apache-2.0 (see `LICENSE`, `NOTICE`) |
 | Dependencies | Go standard library only |
 
 ## Status
 
-The driver is released as a `v0.1` series for KingbaseES PG-wire (V9) deployments.
+The driver is released as a `v0.3` series for KingbaseES PG-wire (V9) deployments.
 The PG-wire implementation covers the initial scope (DSN/auth, catalog, query/binding,
 mode-specific codecs, routine INOUT/`sql.Out` where the listener returns an
 output row, transactions, COPY IN and COPY OUT, cursors, listeners, metadata, generated IDs)
@@ -109,7 +109,7 @@ environment fallback and programmatic `Config`/`NewConnector` usage.
 
 ## Development
 
-Requires Go 1.26.0 or newer, and golangci-lint v2.14.0.
+Requires Go 1.27.0 or newer, and golangci-lint v2.14.0.
 
 ```sh
 go build ./...
@@ -127,7 +127,7 @@ MSVCRT-era MinGW-w64 (for example an old pre-UCRT gcc build) produces a test bin
 start with `0xc0000139`, while a UCRT build such as llvm-mingw works.
 
 CI (`.github/workflows/ci.yml`) runs build, vet and the unit suite on the hosted
-Linux (amd64/arm64), Windows (amd64) and macOS-arm64 images with Go 1.26.x;
+Linux (amd64/arm64), Windows (amd64) and macOS-arm64 images with Go 1.27.x;
 the Linux job additionally runs `-race`, compiles the live suite and enforces the
 90% coverage floor on the uploaded profile. `darwin/amd64` is cross-compiled and
 vetted locally because the hosted macOS image is arm64. Tag pushes publish a

@@ -1,7 +1,7 @@
 # KingbaseES Go Driver — Capability Matrix
 
 > Status: initial PG-wire scope implemented and tested offline; one operator four-mode deployment is **accepted (scope-limited)**; the exact build and driver revision of that run live in the acceptance artifacts, not in this matrix; live TLS acceptance is deferred by operator decision (O8)
-> Date: 2026-12-17 (F-701 transaction-context notes refreshed; TLS deferral recorded 2026-11-26)
+> Date: 2026-12-22 (Go baseline refreshed; F-701 transaction-context notes refreshed 2026-12-17; TLS deferral recorded 2026-11-26)
 > Companion documents: [Usage and Configuration](go-driver-usage.md) · [Architecture Design](go-driver-architecture-design.md) · [Development Plan and Progress](go-driver-development.md)
 
 ## Reading Guide
@@ -155,7 +155,7 @@ DSN parsing, bounded PG-wire framing, a scripted offline peer, the startup excha
 | F-1104 | Concurrency tests | P0 | both | multiple modes interleaved + `-race` | done | done | accepted |
 | F-1105 | Performance baseline | P2 | live | Actual single-row/COPY workloads measured on the deployment (`TestLivePerformanceBaseline`, opt-in `KINGBASE_TEST_PERF=1`, log-only with `perf-<mode>.json`); explicitly deferrable outside release blockers | done | done | accepted |
 | F-1106 | Repository lint rules | P0 | offline | Run existing .golangci.yml once product module exists | done | done | n/a |
-| F-1107 | Toolchain/platform/package release contract | P0 | offline | Go 1.26.0; module github.com/cocosip/go-kingbase from Git origin; Apache-2.0; all six release targets (linux/windows/darwin × amd64/arm64) cross-compile and vet clean, CI runs the ubuntu/windows/macOS-arm64 hosted images plus the arm64 Linux image on Go 1.26.x; stdlib-only core; package smoke checks at T-051/T-053, and an external module consumes the package through `go doc`/`go vet` | done | done | n/a |
+| F-1107 | Toolchain/platform/package release contract | P0 | offline | Go 1.27.0; module github.com/cocosip/go-kingbase from Git origin; Apache-2.0; all six release targets (linux/windows/darwin × amd64/arm64) cross-compile and vet clean, CI runs the ubuntu/windows/macOS-arm64 hosted images plus the arm64 Linux image on Go 1.27.x; stdlib-only core; package smoke checks at T-051/T-053, and an external module consumes the package through `go doc`/`go vet` | done | done | n/a |
 
 ## 12. MySQL Transport Backend (conditional)
 

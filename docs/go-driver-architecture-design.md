@@ -1,7 +1,7 @@
 # KingbaseES Go Driver — Architecture Design
 
 > Status: corrected requirements and interface contract; the initial PG-wire scope is implemented, M0–M4 are complete and one operator four-instance profile is **accepted (scope-limited)**; its exact build and driver revision live in the acceptance artifacts, not in this contract
-> Date: 2026-11-24 (status line refreshed 2026-12-17)
+> Date: 2026-11-24 (status line and Go baseline refreshed 2026-12-22)
 > Companion documents: [Usage and Configuration](go-driver-usage.md) · [Capability Matrix](go-driver-capabilities.md) · [Development Plan and Progress](go-driver-development.md)
 > Premise: an independent implementation, with no vendor implementation copied. Source inspection has informed this specification, so it is not evidence of a formal clean-room process. Vendor source and generated OID lists are research evidence, not live-server acceptance.
 > Implementation: the scaffold, connection/query/catalog/mode layers and the M4 quality items are committed and pass the offline suite ([progress tracker](go-driver-development.md)); the profile acceptance with its scope limits is recorded in the [live acceptance record](go-driver-development.md#94-accepted-profile-operator-four-mode-run-2026-11-26), and live TLS acceptance is deferred by operator decision (O8).
@@ -225,7 +225,7 @@ Profiles carry only offline-verified semantic knobs. The verified PG baseline cu
 
 ### 7.1 database/sql value boundary
 
-Classic Rows.Next exposes only nil, bool, int64, float64, string, []byte and time.Time (R2). Private codec representations normalize at that boundary. No default result is sql.NullBool, a narrow integer, decimal.Decimal, civil.Date/Time or []T. A newer optional scanning interface cannot alter this baseline; the Go baseline is 1.26.0 (§13.1).
+Classic Rows.Next exposes only nil, bool, int64, float64, string, []byte and time.Time (R2). Private codec representations normalize at that boundary. No default result is sql.NullBool, a narrow integer, decimal.Decimal, civil.Date/Time or []T. A newer optional scanning interface cannot alter this baseline; the Go baseline is 1.27.0 (§13.1).
 
 | Database value | Default non-NULL value / ScanType | Contract |
 |---|---|---|
@@ -407,7 +407,7 @@ Read configured material at physical connect. Strict sampled POSIX secret permis
 
 Live TLS acceptance is deferred by operator decision (O8 in the [progress tracker](go-driver-development.md)): the reference deployment offers no TLS listener, so the trust/verification policy measured by the offline suite (F-804/F-805 offline done) stays unaccepted live and no TLS support claim is published until a TLS-enabled deployment is confirmed.
 
-MySQL TLS is independently accepted in V8/V15 with the same configured trust policy. SM3 password authentication does not establish national-crypto TLS/certificate support. Runtime TLS-version/cipher policy is verified against the Go 1.26.0 baseline.
+MySQL TLS is independently accepted in V8/V15 with the same configured trust policy. SM3 password authentication does not establish national-crypto TLS/certificate support. Runtime TLS-version/cipher policy is verified against the Go 1.27.0 baseline.
 
 ## 13. Package Layout
 
@@ -435,17 +435,17 @@ PG-wire-shaped until then.
 
 ### 13.1 Confirmed module and Go baseline
 
-Use Go **1.26.0** for development and the baseline CI build/test/lint jobs, which install Go 1.26.x. The product module path is **github.com/cocosip/go-kingbase**, derived from the configured Git origin, git@github.com:cocosip/go-kingbase.git. Package name is kingbase and database/sql driver registration remains kingbase. The vendor sample package name gokb is not reused, so imports cannot be confused with the official sample tree.
+Use Go **1.27.0** for development and the baseline CI build/test/lint jobs, which install Go 1.27.x. The product module path is **github.com/cocosip/go-kingbase**, derived from the configured Git origin, git@github.com:cocosip/go-kingbase.git. Package name is kingbase and database/sql driver registration remains kingbase. The vendor sample package name gokb is not reused, so imports cannot be confused with the official sample tree.
 
 When T-001 creates the root go.mod, it must begin with:
 
 ```go
 module github.com/cocosip/go-kingbase
 
-go 1.26.0
+go 1.27.0
 ```
 
-Use github.com/cocosip/go-kingbase in imports, examples and package-release checks. T-001 created the module, license (Apache-2.0 with NOTICE), dependency policy (standard library only for the core driver), support matrix (linux/windows/darwin on amd64/arm64) and CI contract (Go 1.26.x, golangci-lint v2.14.0). O7 is therefore resolved; package smoke checks remain part of T-051/T-053.
+Use github.com/cocosip/go-kingbase in imports, examples and package-release checks. T-001 created the module, license (Apache-2.0 with NOTICE), dependency policy (standard library only for the core driver), support matrix (linux/windows/darwin on amd64/arm64) and CI contract (Go 1.27.x, golangci-lint v2.14.0). O7 is therefore resolved; package smoke checks remain part of T-051/T-053.
 
 ## 14. API and Migration Compatibility
 
@@ -591,7 +591,7 @@ References were reviewed on 2026-11-24. Go interface/protocol specifications est
 | Ref | Primary source | What it establishes / limit |
 |---|---|---|
 | R1 | [Kingbase V9 parameter FAQ](https://help.kingbase.com.cn/v9/faq/faq-new/parameter.html) | database_mode is listed under internal parameters set at build/initdb time; exact product/release applicability remains V14 |
-| R2 | [Go database/sql/driver](https://pkg.go.dev/database/sql/driver) | Value, ErrBadConn, ConnBeginTx, reset/validation timing and metadata contracts; implementation must verify the selected Go 1.26.0 baseline |
+| R2 | [Go database/sql/driver](https://pkg.go.dev/database/sql/driver) | Value, ErrBadConn, ConnBeginTx, reset/validation timing and metadata contracts; implementation must verify the selected Go 1.27.0 baseline |
 | R3 | [Go database/sql](https://pkg.go.dev/database/sql) | Scan/Scanner/Valuer/Out and pinned Conn lifecycle; newer optional interfaces are not a baseline requirement |
 | R4 | [PostgreSQL 12 protocol flow](https://www.postgresql.org/docs/12/protocol-flow.html) | asynchronous-message parsing and cancellation model; verify Kingbase behaviour separately |
 | R5 | [PostgreSQL 12 SSL](https://www.postgresql.org/docs/12/libpq-ssl.html) | historical require-with-CA and private-key policy; official Go source below is the actual migration baseline |
