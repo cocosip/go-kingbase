@@ -36,7 +36,7 @@ scope and acceptance:
 - [Capability matrix](docs/go-driver-capabilities.md)
 - [Development plan and progress](docs/go-driver-development.md) (includes the live acceptance record)
 
-Release history is recorded in [CHANGELOG.md](CHANGELOG.md).
+Release history is recorded in [changelog.md](docs/changelog.md).
 
 ## DSN configuration
 
