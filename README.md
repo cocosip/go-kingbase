@@ -128,10 +128,13 @@ start with `0xc0000139`, while a UCRT build such as llvm-mingw works.
 
 CI (`.github/workflows/ci.yml`) runs build, vet and the unit suite on the hosted
 Linux (amd64/arm64), Windows (amd64) and macOS-arm64 images with Go 1.27.x;
-the Linux job additionally runs `-race`, compiles the live suite and enforces the
-90% coverage floor on the uploaded profile. `darwin/amd64` is cross-compiled and
-vetted locally because the hosted macOS image is arm64. Tag pushes publish a
-GitHub release (`release.yml`); CodeQL and Dependabot run on their own schedules.
+the Linux amd64 job additionally compiles the live suite, enforces the 90%
+coverage floor on the uploaded profile and a separate Linux job runs
+`go test -race ./...` with cgo enabled. A CGO-free cross-build matrix compiles
+`linux/amd64`, `linux/arm64`, `windows/amd64`, `darwin/amd64` and
+`darwin/arm64`. Tag pushes publish a GitHub release (`release.yml`) after the
+deterministic Linux test, lint, race and cross-build gates pass; CodeQL and
+Dependabot run on their own schedules.
 
 The reference deployment (V9R1C010, one installation with four instances) offers
 no TLS listener and enables only `scram-sha-256`, and the SQL Server-compatible
