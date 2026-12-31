@@ -372,6 +372,133 @@ func TestStatementOnRetiredConnection(t *testing.T) {
 	if err := statement.Close(); err != nil {
 		t.Fatalf("Close on retired connection: %v", err)
 	}
+	if err := statement.Close(); err != nil {
+		t.Fatalf("second Close on retired connection: %v", err)
+	}
+}
+
+// TestPreparedStatementReprepareRejectsRetiredHandle covers an epoch-mismatched
+// cached handle whose connection has been retired or whose statement is closed:
+// the re-prepare path must report driver.ErrBadConn before sending.
+func TestPreparedStatementReprepareRejectsRetiredHandle(t *testing.T) {
+	for _, statement := range []*stmt{
+		{conn: &conn{}, epoch: 1, closed: true},
+		{conn: &conn{}, epoch: 1},
+	} {
+		if _, err := statement.ExecContext(context.Background(), nil); !errors.Is(err, driver.ErrBadConn) {
+			t.Fatalf("ExecContext with closed=%t error = %v, want driver.ErrBadConn", statement.closed, err)
+		}
+	}
+}
+
+// TestPreparedStatementReprepareHonorsCanceledContext covers a cached handle
+// after DEALLOCATE ALL when the caller's context is already canceled: the
+// re-Parse must fail before writing.
+func TestPreparedStatementReprepareHonorsCanceledContext(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if !describePrepared(peer, "SELECT 1", nil) {
+			return
+		}
+		payload, ok := expectMessage(peer, wire.MsgQuery)
+		if !ok {
+			return
+		}
+		if query, err := wire.DecodeQuery(payload); err != nil || query != "DEALLOCATE ALL" {
+			peer.Errorf("deallocate query = %q, err %v, want DEALLOCATE ALL", query, err)
+			return
+		}
+		_ = peer.CommandComplete("DEALLOCATE ALL")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	prepared, err := physical.PrepareContext(context.Background(), "SELECT 1")
+	if err != nil {
+		t.Fatalf("PrepareContext: %v", err)
+	}
+	statement := prepared.(*stmt)
+	if _, err := physical.ExecContext(context.Background(), "DEALLOCATE ALL", nil); err != nil {
+		t.Fatalf("DEALLOCATE ALL: %v", err)
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := statement.ExecContext(cancelled, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ExecContext with a canceled context = %v, want context.Canceled", err)
+	}
+	if _, err := statement.QueryContext(cancelled, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("QueryContext with a canceled context = %v, want context.Canceled", err)
+	}
+	if physical.netConn == nil {
+		t.Error("a pre-send cancellation retired the connection")
+	}
+	_ = physical.Close()
+}
+
+// TestPreparedStatementReprepareServerError covers a failed re-Parse (not the
+// duplicate-name case): the server error is returned and the connection stays
+// available for a later release.
+func TestPreparedStatementReprepareServerError(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		if !describePrepared(peer, "SELECT 1", nil) {
+			return
+		}
+		payload, ok := expectMessage(peer, wire.MsgQuery)
+		if !ok {
+			return
+		}
+		if query, err := wire.DecodeQuery(payload); err != nil || query != "DEALLOCATE ALL" {
+			peer.Errorf("deallocate query = %q, err %v, want DEALLOCATE ALL", query, err)
+			return
+		}
+		_ = peer.CommandComplete("DEALLOCATE ALL")
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		if _, ok := expectMessage(peer, wire.MsgParse); !ok {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgDescribe); !ok {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgSync); !ok {
+			return
+		}
+		_ = peer.ErrorResponse(
+			wire.ErrorField{Code: wire.ErrorSeverity, Value: testSeverity},
+			wire.ErrorField{Code: wire.ErrorCode, Value: "42601"},
+			wire.ErrorField{Code: wire.ErrorMessage, Value: "syntax error"},
+		)
+		_ = peer.ReadyForQuery(wire.StatusIdle)
+		waitTerminate(peer)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	prepared, err := physical.PrepareContext(context.Background(), "SELECT 1")
+	if err != nil {
+		t.Fatalf("PrepareContext: %v", err)
+	}
+	statement := prepared.(*stmt)
+	if _, err := physical.ExecContext(context.Background(), "DEALLOCATE ALL", nil); err != nil {
+		t.Fatalf("DEALLOCATE ALL: %v", err)
+	}
+	_, err = statement.ExecContext(context.Background(), nil)
+	var serverErr *Error
+	if !errors.As(err, &serverErr) || serverErr.Code != "42601" {
+		t.Fatalf("re-prepare error = %v, want SQLSTATE 42601", err)
+	}
+	if physical.netConn == nil {
+		t.Error("a definite re-prepare server error retired the connection")
+	}
+	_ = physical.Close()
 }
 
 type countingValuer struct {

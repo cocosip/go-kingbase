@@ -7,8 +7,9 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
-	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -45,8 +46,16 @@ func TestLiveOrdinaryRoleCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseConfig: %v", err)
 	}
-	dsn := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=%s",
-		cfg.Host, cfg.Port, role, password, cfg.Database, cfg.SSLMode)
+	fields := []string{
+		"host=" + liveQuoted(cfg.Host),
+		"port=" + strconv.Itoa(cfg.Port),
+		"user=" + liveQuoted(role),
+		"password=" + liveQuoted(password),
+		"dbname=" + liveQuoted(cfg.Database),
+		"sslmode=" + cfg.SSLMode.String(),
+	}
+	fields = append(fields, liveTLSParams(cfg)...)
+	dsn := strings.Join(fields, " ")
 	roleDB, err := sql.Open("kingbase", dsn)
 	if err != nil {
 		t.Fatalf("role Open: %v", err)

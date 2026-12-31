@@ -4,6 +4,43 @@ Notable changes to `github.com/cocosip/go-kingbase`. Releases are git tags on
 the module root, so a consumer pins one with `go get
 github.com/cocosip/go-kingbase@<version>`.
 
+## v0.4.0 — 2026-12-31
+
+### Added
+
+- **Live TLS acceptance.** The live suite gained `TestLiveTLSModes` (require,
+  verify-ca, verify-full with the deployment CA, client certificate material and
+  plaintext `disable`), `TestLiveTLSRejectsBadTrust` (missing root and untrusted
+  CA fail closed) and `TestLiveTargetSessionAttrs` (read-write accepted,
+  read-only rejected on the primary). The evidence matrix now records the
+  verified Full trust path and the server's `pg_stat_ssl` result.
+- **PG-mode vendor-compatible placeholders.** The PG profile rewrites `:n`
+  positional binds (occurrence order) and `$name` named binds; compatibility
+  modes keep their server-native `:n`/`@var` pass-through.
+- **Offline regression cases** for re-prepare failures after
+  `DEALLOCATE ALL`/`DISCARD ALL`, COPY option escape errors and upper/lowercase
+  hex digits, OUT destination variants, result-drain uncertainty and session
+  tokenizer edge cases.
+
+### Changed
+
+- **TLS acceptance and server capability status.** Live TLS is now proven on the
+  TLS-enabled V9R1C010 deployment: `F-804`/`F-805` live states move to accepted,
+  V8 is evidenced and O8 is closed for this deployment. The all-mode packaging
+  profiles `V9-A-PG`/`V9-A-ORA`/`V9-A-MY`/`V9-A-SQL` are accepted from the
+  2026-12-31 four-mode run over `sslmode=verify-full`.
+- Capabilities the current deployment cannot support are marked temporarily
+  unsupported: cleartext/MD5/SM3 authentication (SCRAM-only `sys_hba.conf`),
+  native MySQL transport, V8R6, GSS/SSPI, single-mode packaging profiles and a
+  successful read-only `target_session_attrs` selection (no replica).
+
+### Documentation
+
+- Status, verification and coverage records refreshed from the measured run:
+  live suite 70 probes per mode (pg 62/8, oracle 53/17, mysql 56/14,
+  sqlserver 55/15 passed/skipped, zero failures); offline suite 722 tests,
+  combined coverage 93.2% (root 98.9%, wire 100%, auth 98.1%, sm3 97.5%).
+
 ## v0.3.0 — 2026-12-22
 
 ### Fixed

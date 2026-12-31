@@ -23,6 +23,26 @@ func liveQuoted(value string) string {
 	return "'" + strings.ReplaceAll(strings.ReplaceAll(value, `\`, `\\`), "'", `\'`) + "'"
 }
 
+// liveTLSParams returns the trust-material parameters of the configured
+// deployment (including the live root-cert override) so derived test DSNs keep
+// the same TLS policy instead of silently dropping the CA.
+func liveTLSParams(cfg *kingbase.Config) []string {
+	if cfg.SSLMode == kingbase.SSLDisable {
+		return nil
+	}
+	var params []string
+	if root := liveTLSRootCertOptional(cfg); root != "" {
+		params = append(params, "sslrootcert="+liveQuoted(root))
+	}
+	if cfg.SSLCert != "" {
+		params = append(params, "sslcert="+liveQuoted(cfg.SSLCert))
+	}
+	if cfg.SSLKey != "" {
+		params = append(params, "sslkey="+liveQuoted(cfg.SSLKey))
+	}
+	return params
+}
+
 // TestLiveWrongPasswordRejected proves a bad credential is a definite server
 // rejection: no session is published, the failure is not a transport error, and
 // a server error keeps its SQLSTATE through the startup path.
@@ -31,9 +51,17 @@ func TestLiveWrongPasswordRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseConfig: %v", err)
 	}
-	dsn := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=%s connect_timeout=15",
-		liveQuoted(cfg.Host), cfg.Port, liveQuoted(cfg.User),
-		liveQuoted("definitely-not-the-password"), liveQuoted(cfg.Database), cfg.SSLMode)
+	fields := []string{
+		"host=" + liveQuoted(cfg.Host),
+		"port=" + strconv.Itoa(cfg.Port),
+		"user=" + liveQuoted(cfg.User),
+		"password=" + liveQuoted("definitely-not-the-password"),
+		"dbname=" + liveQuoted(cfg.Database),
+		"sslmode=" + cfg.SSLMode.String(),
+	}
+	fields = append(fields, liveTLSParams(cfg)...)
+	fields = append(fields, "connect_timeout=15")
+	dsn := strings.Join(fields, " ")
 	db, err := sql.Open("kingbase", dsn)
 	if err != nil {
 		t.Fatalf("Open: %v", err)

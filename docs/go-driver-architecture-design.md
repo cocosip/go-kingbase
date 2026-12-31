@@ -1,10 +1,10 @@
 # KingbaseES Go Driver — Architecture Design
 
-> Status: corrected requirements and interface contract; the initial PG-wire scope is implemented, M0–M4 are complete and one operator four-instance profile is **accepted (scope-limited)**; its exact build and driver revision live in the acceptance artifacts, not in this contract
-> Date: 2026-11-24 (status line and Go baseline refreshed 2026-12-22)
+> Status: corrected requirements and interface contract; the initial PG-wire scope is implemented, M0–M4 are complete and the operator four-instance and all-mode packaging profiles are **accepted (scope-limited)**; their exact build and driver revision live in the acceptance artifacts, not in this contract
+> Date: 2026-11-24 (status line and TLS acceptance refreshed 2026-12-31; Go baseline refreshed 2026-12-22)
 > Companion documents: [Usage and Configuration](go-driver-usage.md) · [Capability Matrix](go-driver-capabilities.md) · [Development Plan and Progress](go-driver-development.md)
 > Premise: an independent implementation, with no vendor implementation copied. Source inspection has informed this specification, so it is not evidence of a formal clean-room process. Vendor source and generated OID lists are research evidence, not live-server acceptance.
-> Implementation: the scaffold, connection/query/catalog/mode layers and the M4 quality items are committed and pass the offline suite ([progress tracker](go-driver-development.md)); the profile acceptance with its scope limits is recorded in the [live acceptance record](go-driver-development.md#94-accepted-profile-operator-four-mode-run-2026-11-26), and live TLS acceptance is deferred by operator decision (O8).
+> Implementation: the scaffold, connection/query/catalog/mode layers and the M4 quality items are committed and pass the offline suite ([progress tracker](go-driver-development.md)); the profile acceptance with its scope limits is recorded in the [live acceptance record](go-driver-development.md#94-accepted-profile-operator-four-mode-run-2026-11-26), including the 2026-12-31 TLS-enabled re-acceptance.
 
 ## 1. Goals and Confirmed Requirements
 
@@ -15,7 +15,7 @@
 
 The resulting core model:
 
-> **Mode selects semantics; protocol selects the handshake; verified identity and catalog select supported capabilities.** V9 PG-wire profiles are the first-release target. V8 and MySQL wire require separate acceptance before any support claim.
+> **Mode selects semantics; protocol selects the handshake; verified identity and catalog select supported capabilities.** V9 PG-wire profiles are the first-release target. V8R6 and MySQL wire require separate acceptance before any support claim.
 
 ## 2. Difference Model (the factual basis of this design)
 
@@ -125,7 +125,7 @@ flowchart TD
 - Record raw server_version/server_version_num when supplied and raw product release from a bounded verified version query. SELECT version() is a candidate for V16; do not invent a product function. Preserve unparsed strings and report unknown fields. A required but unestablished identity prevents acceptance of that profile.
 - Sampled official mode documentation describes instance-initialization selection. Do not assert CREATE DATABASE ... DBCOMPATIBILITY support or mutable per-database modes without release-specific evidence. Read through the intended target connection without inferring where the mode is stored. V14 checks scope without requiring unsupported DDL.
 - compatibilityMode declares client semantics; it never changes the server mode. Startup/verified-query evidence is authoritative; a conflicting explicit declaration fails. If discovery is unavailable, an explicit declaration is allowed only as labelled unverified fallback, subject to identity/catalog requirements (§9).
-- V8R3 compatible_level is historical evidence, not an established V9 synonym. V8 is later work; V11/V13 gate future claims.
+- V8R3 compatible_level is historical evidence, not an established V9 synonym. V8R6 is later work; V11/V13 gate future claims.
 - PG and sys catalog names are candidates verified per profile. Generated SDK lists do not establish live namespace, shape or access permissions.
 
 ### 3.2 Protocol and deployment scope
@@ -405,7 +405,7 @@ For PG preserve sampled official Go R003/R004 semantics: require encrypts withou
 
 Read configured material at physical connect. Strict sampled POSIX secret permissions apply to sslkey only, not public sslcert/root certificates; Windows handling is separate. Tests include readable public certificates, unsafe private keys, missing/invalid material, key mismatch, untrusted/expired chain and wrong hostname. §14 records strict-missing-file migration differences.
 
-Live TLS acceptance is deferred by operator decision (O8 in the [progress tracker](go-driver-development.md)): the reference deployment offers no TLS listener, so the trust/verification policy measured by the offline suite (F-804/F-805 offline done) stays unaccepted live and no TLS support claim is published until a TLS-enabled deployment is confirmed.
+Live TLS acceptance is evidenced on the TLS-enabled deployment (F-804/F-805 live accepted, V8 recorded in the [live acceptance record](go-driver-development.md)): all four PG-wire instances accept require, verify-ca and verify-full with the deployment CA, load client certificate material, and reject missing or untrusted CA material without a fallback; wrong-host verification and POSIX private-key permission modes remain offline/CI proof because the deployment has no extra hostname alias and the acceptance host is not the POSIX CI runner.
 
 MySQL TLS is independently accepted in V8/V15 with the same configured trust policy. SM3 password authentication does not establish national-crypto TLS/certificate support. Runtime TLS-version/cipher policy is verified against the Go 1.27.0 baseline.
 
@@ -475,7 +475,7 @@ Comparison source is the sibling `kbconnector-dotnet` design, used as research e
 | SDK research | static OID fixtures labelled package/version/hash; never called captured pg_type |
 | Catalog replay | synthetic hostile namespace/shape cases plus genuine captures with product/edition/mode/protocol/query/time and redacted provenance |
 | Protocol | testpeer auth/query/COPY/results plus negative/oversized lengths, split frames/counts, mid-header/body EOF, async messages, trailing errors and bounded drain/reset/cancel races |
-| Integration | live evidence per supported V9 profile; unavailable profiles pending/unclaimed; separate V8/MySQL manifests |
+| Integration | live evidence per supported V9 profile; unavailable profiles pending/unclaimed; separate V8R6/MySQL manifests |
 | Concurrency | multi-mode isolation/-race on eligible supported toolchain/platform; no global mode/codec |
 | Release | Go/platform/module/license decisions closed; scoped P0/P1 accepted; P2 deferrals visible; lint/package/examples/dependencies verified |
 

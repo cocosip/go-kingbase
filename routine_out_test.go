@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cocosip/go-kingbase/internal/testpeer"
 	"github.com/cocosip/go-kingbase/internal/wire"
@@ -217,6 +218,39 @@ func TestNewOutArgumentRejectsNilAndUnconvertibleInput(t *testing.T) {
 	if _, err := newOutArgument(sql.Out{Dest: &fn, In: true}); err == nil ||
 		!strings.Contains(err.Error(), "sql.Out input") {
 		t.Errorf("newOutArgument(unconvertible input) error = %v, want an input conversion failure", err)
+	}
+}
+
+// TestOutDestinationSupportedVariants covers the destination kinds the OUT
+// gate accepts before execution: sql.Scanner, time.Time, []byte and a named
+// []byte alias, while other slices and plain structs stay rejected.
+func TestOutDestinationSupportedVariants(t *testing.T) {
+	var nullable sql.NullString
+	cases := []struct {
+		name string
+		dest any
+		want bool
+	}{
+		{"scanner", &nullable, true},
+		{"time", new(time.Time), true},
+		{"bytes", new([]byte), true},
+		{"named bytes", new(routineCovBlob), true},
+		{"int slice", new([]int), false},
+		{"struct", new(struct{ X int }), false},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if got := outDestinationSupported(reflect.ValueOf(testCase.dest).Elem()); got != testCase.want {
+				t.Fatalf("outDestinationSupported(%T) = %t, want %t", testCase.dest, got, testCase.want)
+			}
+			_, err := newOutArgument(sql.Out{Dest: testCase.dest})
+			if testCase.want && err != nil {
+				t.Fatalf("newOutArgument(%T): %v", testCase.dest, err)
+			}
+			if !testCase.want && err == nil {
+				t.Fatalf("newOutArgument(%T) accepted an unsupported destination", testCase.dest)
+			}
+		})
 	}
 }
 

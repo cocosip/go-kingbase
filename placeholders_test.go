@@ -41,6 +41,10 @@ func TestPlanPlaceholders(t *testing.T) {
 		{"named colon", "SELECT * FROM t WHERE id = :id AND name = :name", "SELECT * FROM t WHERE id = $1 AND name = $2", 2},
 		{"named repeated", "SELECT :id, :id + 1", "SELECT $1, $1 + 1", 1},
 		{"named at", "SELECT * FROM t WHERE id = @id", "SELECT * FROM t WHERE id = $1", 1},
+		{"colon positional", "SELECT :1, :2 FROM t", "SELECT $1, $2 FROM t", 2},
+		{"colon positional occurrence order", "SELECT :1, :1 + 1", "SELECT $1, $2 + 1", 2},
+		{"dollar named", "SELECT * FROM t WHERE id = $id AND name = $name", "SELECT * FROM t WHERE id = $1 AND name = $2", 2},
+		{"dollar named repeated", "SELECT $id, $id + 1", "SELECT $1, $1 + 1", 1},
 		{"doubled quotes", "SELECT '', '' , ?", "SELECT '', '' , $1", 1},
 		{
 			"literals and comments",
@@ -133,7 +137,13 @@ func TestPlanPlaceholdersRejects(t *testing.T) {
 		{"mixed reverse", "SELECT $1 WHERE a = ?", "mixed"},
 		{"mixed named question", "SELECT :id WHERE a = ?", "mixed"},
 		{"mixed named explicit", "SELECT @id WHERE a = $1", "mixed"},
-		{"mixed named prefixes", "SELECT :id, @other", "mixed @ and :"},
+		{"mixed named prefixes", "SELECT :id, @other", "mixed named placeholder prefixes"},
+		{"mixed colon positional question", "SELECT :1 WHERE a = ?", "mixed"},
+		{"mixed colon positional explicit", "SELECT :1 WHERE a = $1", "mixed"},
+		{"mixed colon positional named", "SELECT :1 WHERE a = :id", "mixed"},
+		{"mixed dollar named question", "SELECT $id WHERE a = ?", "mixed"},
+		{"mixed dollar named explicit", "SELECT $id WHERE a = $1", "mixed"},
+		{"mixed dollar named colon", "SELECT $id, :other", "mixed named placeholder prefixes"},
 		{"zero index", "SELECT $0", "invalid placeholder"},
 	}
 	for _, tc := range cases {
@@ -460,6 +470,64 @@ func TestQueryBindsNamedPlaceholders(t *testing.T) {
 	}
 }
 
+// TestQueryBindsDollarNamedPlaceholders proves the vendor-compatible $name
+// spelling maps to the same stable named ordinals as :name.
+func TestQueryBindsDollarNamedPlaceholders(t *testing.T) {
+	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
+		if !startupOK(peer) {
+			return
+		}
+		payload, ok := expectMessage(peer, wire.MsgParse)
+		if !ok {
+			return
+		}
+		_, sql, _, err := wire.DecodeParse(payload)
+		if err != nil || sql != "SELECT $1, $1, $2" {
+			peer.Errorf("parse sql = %q err %v", sql, err)
+			return
+		}
+		payload, ok = expectMessage(peer, wire.MsgBind)
+		if !ok {
+			return
+		}
+		_, _, _, params, _, err := wire.DecodeBind(payload)
+		if err != nil || len(params) != 2 || string(params[0]) != "7" || string(params[1]) != testColumnName {
+			peer.Errorf("bind params = %q err %v", params, err)
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgDescribe); !ok {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgExecute); !ok {
+			return
+		}
+		if _, ok := expectMessage(peer, wire.MsgSync); !ok {
+			return
+		}
+		_ = peer.WriteMessage(wire.MsgParseComplete, nil)
+		_ = peer.WriteMessage(wire.MsgBindComplete, nil)
+		_ = peer.SendResult([]wire.ColumnDescription{
+			{Name: "n", TypeOID: 23, TypeLen: 4, TypeMod: -1, Format: 0},
+		}, [][][]byte{{[]byte("1")}}, "SELECT 1", wire.StatusIdle)
+		waitTerminate(peer)
+	})
+	physical, err := connectPeer(t, srv, "")
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = physical.Close() }()
+	rows, err := physical.QueryContext(context.Background(), "SELECT $id, $id, $name", []driver.NamedValue{
+		{Name: "id", Value: int64(7)},
+		{Name: "name", Value: "name"},
+	})
+	if err != nil {
+		t.Fatalf("QueryContext: %v", err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
 func TestNamedBindingRejectsMissingUnknownAndDuplicate(t *testing.T) {
 	srv := testpeer.Start(t, func(peer *testpeer.Conn) {
 		if !startupOK(peer) {
@@ -529,8 +597,8 @@ func TestPlanPlaceholdersRejectsMixedOrder(t *testing.T) {
 	}{
 		{"question then colon", "SELECT ? , :id", "mixed"},
 		{"question then at", "SELECT ? , @id", "mixed"},
-		{"at then colon", "SELECT @id, :other", "mixed @ and :"},
-		{"colon then at", "SELECT :id, @other", "mixed @ and :"},
+		{"at then colon", "SELECT @id, :other", "mixed named placeholder prefixes"},
+		{"colon then at", "SELECT :id, @other", "mixed named placeholder prefixes"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

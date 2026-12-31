@@ -1,7 +1,7 @@
 # KingbaseES Go Driver — Capability Matrix
 
-> Status: initial PG-wire scope implemented and tested offline; one operator four-mode deployment is **accepted (scope-limited)**; the exact build and driver revision of that run live in the acceptance artifacts, not in this matrix; live TLS acceptance is deferred by operator decision (O8)
-> Date: 2026-12-22 (Go baseline refreshed; F-701 transaction-context notes refreshed 2026-12-17; TLS deferral recorded 2026-11-26)
+> Status: initial PG-wire scope implemented and tested offline; the operator four-mode and V9-A all-mode packaging profiles are **accepted (scope-limited)** with live TLS acceptance evidenced; the exact build and driver revision of each run live in the acceptance artifacts, not in this matrix; capabilities the current deployment cannot support are marked temporarily unsupported
+> Date: 2026-12-31 (TLS live acceptance and V9-A profiles accepted; Go baseline refreshed 2026-12-22)
 > Companion documents: [Usage and Configuration](go-driver-usage.md) · [Architecture Design](go-driver-architecture-design.md) · [Development Plan and Progress](go-driver-development.md)
 
 ## Reading Guide
@@ -9,12 +9,12 @@
 - Mode is a server compatibility property. Its exact instance/database scope is release-specific evidence (V14); no unverified DBCOMPATIBILITY syntax is required. The DSN declares/validates semantics, never changes mode.
 - wire_protocol=pg is default; mysql is explicit conditional M5. No automatic handshake selection, reconnect or port fallback.
 - PG catalog is a qualified server capture; static SDK OID tables are research only. Product identity and supported release capabilities are separate from a PostgreSQL-style kernel version.
-- P0/P1 are required for features/profiles included in the release manifest; P1 may use only an explicitly specified safe limitation. P2 may be excluded/deferred with reason; an enabled P2 success claim requires the same applicable proof. V8, M5 and deferred COPY/auth extensions are outside the initial PG release until separately accepted.
-- TLS live acceptance is deferred by operator decision (O8): the reference deployment has no TLS listener, so F-804/F-805 stay offline-only proof and V8 cannot be closed on it. The TLS code path stays implemented and tested offline; no plaintext fallback and no support claim is derived from that.
+- P0/P1 are required for features/profiles included in the release manifest; P1 may use only an explicitly specified safe limitation. P2 may be excluded/deferred with reason; an enabled P2 success claim requires the same applicable proof. V8R6, M5 and deferred COPY/auth extensions are outside the initial PG release until separately accepted.
+- Live TLS acceptance is evidenced on the TLS-enabled deployment (2026-12-31): require, verify-ca and verify-full with the CA, client certificate material and missing/wrong-CA rejection pass on all four PG-wire instances, so F-804/F-805 are live accepted and V8 is closed for this deployment. Wrong-host verification and POSIX private-key permission modes remain offline/CI proof. Capabilities the deployment cannot support (cleartext/MD5/SM3 auth, native MySQL, GSS/SSPI, V8R6, single-mode packaging, replica-dependent read-only target selection) are marked temporarily unsupported below.
 - offline = unit/replay; live = actual server; both = both required. Impl/offline/live statuses below are independent: todo/pending/pending initially. n/a live means the requirement is offline-only, not that a missing server passed.
 - Aggregate live accepted requires all applicable profiles in the release manifest. A blocked/unavailable profile stays pending and cannot be advertised. Tests/provenance live in the progress tracker, with per-profile records in section 17.
 
-DSN parsing, bounded PG-wire framing, a scripted offline peer, the startup exchange with cleartext/MD5/SM3/SCRAM authentication, TLS trust-policy negotiation, simple/extended query-or-exec, server-side prepared statement reuse with drain/retire semantics, type-catalog codecs, transactions, cancel-channel delivery with bounded synchronization, liveness/reset hooks, explicit array scanning and PG-mode generated-ID capture are implemented and tested offline. Live evidence is collected against one operator four-mode deployment and the per-pair records below name the covering test, so a pair is accepted only with its recorded command and artifact.
+DSN parsing, bounded PG-wire framing, a scripted offline peer, the startup exchange with cleartext/MD5/SM3/SCRAM authentication, TLS trust-policy negotiation, simple/extended query-or-exec, server-side prepared statement reuse with drain/retire semantics, type-catalog codecs, transactions, cancel-channel delivery with bounded synchronization, liveness/reset hooks, explicit array scanning and PG-mode generated-ID capture are implemented and tested offline. Live evidence is collected against the operator four-instance and V9-A all-mode packaging deployment over TLS and the per-pair records below name the covering test, so a pair is accepted only with its recorded command and artifact.
 
 ## 1. Connection and Configuration
 
@@ -25,7 +25,7 @@ DSN parsing, bounded PG-wire framing, a scripted offline peer, the startup excha
 | F-103 | Whole physical Connect timeout | P0 | both | Context/timeout covers DNS through identity, mode, catalog and idle validation; close partial sessions | done | done | accepted |
 | F-104 | `application_name` / `fallback_application_name` | P1 | live | verified application-name visibility per backend, not assumed PG SQL on MySQL | done | done | accepted |
 | F-105 | TCP keepalive | P2 | offline | `keepalives_idle` maps onto the dialer; `keepalives_interval`/`keepalives_count` fail explicitly as unsupported parameters | done | done | n/a |
-| F-106 | Multiple hosts and target_session_attrs | P2 | live | Separate opt-in target-selection policy; no protocol or port fallback | done | done | accepted |
+| F-106 | Multiple hosts and target_session_attrs | P2 | live | Separate opt-in target-selection policy; no protocol or port fallback. Live 2026-12-31 proves `read-write` on the primary and the `read-only` mismatch rejection (`TestLiveTargetSessionAttrs`); a successful read-only selection is temporarily unsupported without a replica | done | done | accepted |
 | F-107 | Environment-variable fallback (`KINGBASE_*`) | P2 | offline | explicit parameters win and are never re-read for a configuration the parser already produced, so the connector path cannot be overridden; names are case-insensitive and aliases that differ only in case are not a conflict | done | done | n/a |
 | F-108 | Parameter-name normalization | P0 | offline | lowercase + strip `_`, so `connect_timeout`/`connectTimeout` collapse; canonical `compatibilityMode` (OceanBase-compatible spelling), with `compatibility_mode`/`compatibleMode` and aliases `mode`, `database_mode` accepted | done | done | n/a |
 | F-109 | Case-insensitive enum values | P0 | offline | `MYSQL` / `MySQL` / `mysql` equivalent | done | done | n/a |
@@ -81,7 +81,7 @@ DSN parsing, bounded PG-wire framing, a scripted offline peer, the startup excha
 | ID | Capability | Priority | Verification | Notes | Impl | Offline | Live |
 |---|---|---|---|---|---|---|---|
 | F-401 | Simple query and extended protocol | P0 | both | prepared-statement reuse; one-shot extended and server-side prepare with reuse; a cached handle re-parses itself after `DEALLOCATE ALL`/`DISCARD ALL` (a duplicate-name reply keeps the existing server statement) | done | done | accepted |
-| F-402 | Placeholder lexer and binding plan | P0 | offline | One style; quotes/backticks/brackets/dollar/comments/operators/settings; repeated/reversed names/indexes expand correctly; native `:n`/`@var` pass through per mode | done | done | n/a |
+| F-402 | Placeholder lexer and binding plan | P0 | offline | One style; quotes/backticks/brackets/dollar/comments/operators/settings; repeated/reversed names/indexes expand correctly; PG profile rewrites `:n` positional binds (occurrence order) and `$name` named binds, while compatibility modes pass native `:n`/`@var` through with the server-owned count | done | done | n/a |
 | F-403 | Logical NumInput and call validation | P0 | both | Unique names/max contiguous dollar index; the SQLServer profile reports -1 and `bindValues` still rejects a count that disagrees with the logical plan before sending | done | done | accepted |
 | F-404 | NamedValue/Valuer/NULL conversion | P1 | both | Preserve wrapper target metadata; nil/Null validity, full uint64 range, Valuer once per logical argument; ordinary Valuers resolve once and the SDK wrappers keep their qualified target until Bind | done | done | accepted |
 | F-405 | Qualified target OID inference | P0 | both | Explicit verified target or inference; byte/bool/bytes wrappers cannot hardcode same-named user targets | done | done | accepted |
@@ -128,12 +128,12 @@ DSN parsing, bounded PG-wire framing, a scripted offline peer, the startup excha
 
 | ID | Capability | Priority | Verification | Notes | Impl | Offline | Live |
 |---|---|---|---|---|---|---|---|
-| F-801 | Cleartext and MD5 auth | P0 | both | Only accepted server request forms; offline transcripts plus per-profile live proof | done | done | pending |
+| F-801 | Cleartext and MD5 auth | P0 | both | Only accepted server request forms; offline transcripts plus per-profile live proof. Live state is temporarily unsupported by the current deployment (`sys_hba.conf` enables only `scram-sha-256`); the implementation stays offline-proven | done | done | pending |
 | F-802 | SCRAM-SHA-256 auth | P0 | both | Signature/nonce/iterations/salt/attribute limits and negative vectors | done | done | accepted |
-| F-803 | SM3 password auth | P0 | both | Exact evidenced method; does not imply cryptographic TLS or arbitrary variants | done | done | pending |
-| F-804 | Explicit TLS trust policy | P0 | both | require plus configured existing root verifies CA; verify-ca/full; no downgrade; explicit missing files fail | done | done | pending |
-| F-805 | Private-key/certificate handling | P1 | both | Strict POSIX private-key permissions only; readable public certs accepted; Windows cases separate | done | done | pending |
-| F-806 | Additional auth/security extensions | P2 | both | GSS/SSPI/SCRAM-PLUS etc deferred; unsupported form fails; no downgrade | todo | pending | pending |
+| F-803 | SM3 password auth | P0 | both | Exact evidenced method; does not imply cryptographic TLS or arbitrary variants. Live state is temporarily unsupported by the current deployment (`sys_hba.conf` enables only `scram-sha-256`); the implementation stays offline-proven | done | done | pending |
+| F-804 | Explicit TLS trust policy | P0 | both | require plus configured existing root verifies CA; verify-ca/full; no downgrade; explicit missing files fail. Live 2026-12-31: require/verify-ca/verify-full with CA, missing root and untrusted CA rejection on all four instances (`TestLiveTLSModes`, `TestLiveTLSRejectsBadTrust`); wrong-host verification stays offline | done | done | accepted |
+| F-805 | Private-key/certificate handling | P1 | both | Strict POSIX private-key permissions only; readable public certs accepted; Windows cases separate. Live 2026-12-31 loads client certificate/key material over verify-full (`TestLiveTLSModes`); POSIX permission branches stay offline/CI | done | done | accepted |
+| F-806 | Additional auth/security extensions | P2 | both | GSS/SSPI/SCRAM-PLUS etc temporarily unsupported by the current deployment (no Kerberos/SSPI infrastructure) and deferred by T-059; unsupported form fails; no downgrade | todo | pending | pending |
 
 ## 10. Errors and Diagnostics
 
@@ -149,9 +149,9 @@ DSN parsing, bounded PG-wire framing, a scripted offline peer, the startup excha
 
 | ID | Capability | Priority | Verification | Notes | Impl | Offline | Live |
 |---|---|---|---|---|---|---|---|
-| F-1101 | Unit/contract suite | P0 | offline | Coverage floor at least 90 percent on the combined `./...` profile plus named risk tests; percentage alone is not acceptance. The profile also counts the example programs and the test-only peer harness, which have no meaningful tests, so the product packages alone measure higher (99.2% on the 2026-12-14 revision, 93.1% combined). The branches measured without a named case are recorded as test gaps in [plan section 8.3](go-driver-development.md#83-known-test-gaps-2026-12-14), not as acceptance claims | done | done | n/a |
+| F-1101 | Unit/contract suite | P0 | offline | Coverage floor at least 90 percent on the combined `./...` profile plus named risk tests; percentage alone is not acceptance. The profile also counts the example programs and the test-only peer harness, which have no meaningful tests, so the product packages alone measure higher (root 98.9% on the 2026-12-31 revision, 93.2% combined; wire 100%, auth 98.1%, sm3 97.5%). The branches measured without a named case are recorded as test gaps in [plan section 8.3](go-driver-development.md#83-known-test-gaps-2026-12-31), not as acceptance claims | done | done | n/a |
 | F-1102 | Fake-server/failure suite | P0 | offline | Fragmentation, sizes/counts/EOF, auth faults, async rows, trailing errors, reset/cancel/retry races | done | done | n/a |
-| F-1103 | Scoped real-server profile matrix | P0 | live | V9 profiles first; exact accepted edition/release/mode/wire; unavailable profile pending, V8 later | done | done | accepted |
+| F-1103 | Scoped real-server profile matrix | P0 | live | V9 profiles first; exact accepted edition/release/mode/wire; unavailable profile pending, V8R6 later | done | done | accepted |
 | F-1104 | Concurrency tests | P0 | both | multiple modes interleaved + `-race` | done | done | accepted |
 | F-1105 | Performance baseline | P2 | live | Actual single-row/COPY workloads measured on the deployment (`TestLivePerformanceBaseline`, opt-in `KINGBASE_TEST_PERF=1`, log-only with `perf-<mode>.json`); explicitly deferrable outside release blockers | done | done | accepted |
 | F-1106 | Repository lint rules | P0 | offline | Run existing .golangci.yml once product module exists | done | done | n/a |
@@ -160,6 +160,11 @@ DSN parsing, bounded PG-wire framing, a scripted offline peer, the startup excha
 ## 12. MySQL Transport Backend (conditional)
 
 For deployments whose native MySQL endpoint is established by V12/V15 (Architecture Appendix C). Packaging and compatibility names do not prove listener availability. Selected only by explicit wire_protocol=mysql; excluded from initial PG release.
+
+The current V9R1C010 all-mode deployment exposes PG-derived listeners on all four
+modes only (no native MySQL endpoint), so F-241–F-249 are **temporarily
+unsupported** in this environment and stay `todo/pending/pending`; the offline
+configuration rejection F-240 remains shipped.
 
 | ID | Capability | Priority | Verification | Notes | Impl | Offline | Live |
 |---|---|---|---|---|---|---|---|
@@ -176,7 +181,7 @@ For deployments whose native MySQL endpoint is established by V12/V15 (Architect
 
 ## 13. Live Verification Requirements
 
-The [V1–V19 evidence ledger](go-driver-development.md#5-live-verification) records the 2026-11-25 and 2026-11-26 four-mode runs: V1–V6, V9, V10, V12, V14 and V16–V19 are evidenced on this deployment, V7 is evidenced for the enabled method set (only SCRAM is enabled), V8 is deferred by operator decision (O8) because no listener offers TLS, and V11/V13/V15 remain later-scope items. The four-instance profile is accepted as recorded in section 17; the TLS deferral is a scope decision (O8 in the [progress tracker](go-driver-development.md)), not an accepted limitation. Not-applicable is allowed only for a named excluded profile/feature with reason, never lack of infrastructure. V11/V13 apply to later V8 scope; V15 and native cases of V8/V19 apply when M5 enters the release manifest. Authentication/COPY/notification cases follow enabled features; unsupported extensions remain unclaimed.
+The [V1–V19 evidence ledger](go-driver-development.md#5-live-verification) records the 2026-11-25, 2026-11-26 and 2026-12-31 four-mode runs: V1–V6, V8–V10, V12, V14 and V16–V19 are evidenced on this deployment, V7 is evidenced for the enabled method set (only SCRAM is enabled; cleartext/MD5/SM3 are temporarily unsupported by the server configuration), and V11/V13/V15 remain later-scope items. The operator four-instance and V9-A all-mode packaging profiles are accepted as recorded in section 17; live TLS acceptance covered require/verify-ca/verify-full with CA, client material and missing/wrong-CA rejection, while wrong-host verification and POSIX key permission modes stay offline/CI proof. Not-applicable is allowed only for a named excluded profile/feature with reason, never lack of infrastructure. V11/V13 apply to later V8 scope; V15 and native cases of V8/V19 apply when M5 enters the release manifest. Authentication/COPY/notification cases follow enabled features; unsupported extensions remain unclaimed.
 
 | ID | Item | Required evidence | Blocks |
 |---|---|---|---|
@@ -204,11 +209,11 @@ The [V1–V19 evidence ledger](go-driver-development.md#5-live-verification) rec
 
 - A second connection pool, ORM/provider, SQL dialect translation and database administration are outside this driver. database/sql integration remains required.
 - No built-in product OID table, arbitrary business-SQL translation or automatic protocol/port fallback.
-- V8 is later scope; native MySQL is conditional M5. Neither is advertised by passing V9 PG tests.
+- V8R6 is later scope; native MySQL is conditional M5. Neither is advertised by passing V9 PG tests.
 - GSS/SSPI channel binding (F-806) and the native MySQL backend (M5) stay outside the initial PG release. LISTEN/NOTIFY, keepalive, multi-host, environment fallback and the opt-in benchmark are P2 features that ship with the Live states their section 17 records list, and none of them blocks the release.
 - Compression, LOCAL INFILE, multi-statement execution, unverified long-data streaming and control-query cancellation are not enabled on native MySQL.
 - A separate EF provider is future work, not a Go driver acceptance requirement. No ADO.NET-specific APIs are mechanically copied.
-- Test gaps inside shipped features are not deferrals and not live-proof gaps: they are recorded with their reason in the [development plan section 8.3](go-driver-development.md#83-known-test-gaps-2026-12-14).
+- Test gaps inside shipped features are not deferrals and not live-proof gaps: they are recorded with their reason in the [development plan section 8.3](go-driver-development.md#83-known-test-gaps-2026-12-31).
 
 ## 15. Delivery Milestones
 
@@ -232,7 +237,7 @@ The [V1–V19 evidence ledger](go-driver-development.md#5-live-verification) rec
 | Shared mode-safe internals and pool lifecycle | F-115, F-208, F-209, F-303, F-903 |
 | Exact values, binding, routine/cursor and identities | F-301–F-310, F-402–F-408, F-501–F-506, F-601–F-605 |
 | Native MySQL when independently accepted | F-240–F-249, V12, V15, V19 |
-| V8 later, separate manifest | F-1103, V11, V13 |
+| V8R6 later, separate manifest | F-1103, V11, V13 |
 | Migration and release evidence | F-1002, F-1101–F-1107 |
 
 Ranges above denote existing IDs in that interval, not invented capabilities. Every concrete feature has at least one T-task owner in the progress tracker.
@@ -243,16 +248,16 @@ These are requested target profiles, not a support list. Exact product/edition/r
 
 | Profile | Requested deployment/mode | Wire | Release scope | Exact product/build | Acceptance |
 |---|---|---|---|---|---|
-| V9-OPERATOR-4M | operator deployment: one V9 installation, four instances (pg/oracle/mysql/sqlserver) | pg | first-release target | recorded per run in `evidence-<mode>.json` (`version()`/`server_version` plus the driver revision); the driver gates on nothing here | **accepted (scope-limited)** 2026-11-26; re-verified 2026-12-14 by the audit round (pg 55/8, mysql 49/14, oracle 46/17, sqlserver 49/14 passed/skipped, zero failures) |
-| V9-A-PG | all-mode packaging initialized as PG | pg | first-release target | TBD | pending |
-| V9-A-ORA | all-mode packaging initialized as Oracle | pg | first-release target | TBD | pending |
-| V9-A-MY | all-mode packaging initialized as MySQL | pg | first-release target | TBD | pending |
-| V9-A-SQL | all-mode packaging initialized as SQLServer | pg | first-release target | TBD | pending |
-| V9-S-ORA | actual Oracle single-mode packaging | pg | first-release target if confirmed available | TBD | pending |
-| V9-S-MY | actual MySQL single-mode packaging | pg | first-release target if confirmed available | TBD | pending |
-| V9-S-SQL | actual SQLServer single-mode packaging | pg | first-release target if confirmed available | TBD | pending |
-| V8-LATER | concrete V8 build/mode to be selected | pg | later, excluded initially | TBD | pending |
-| MYSQL-M5 | each confirmed native-endpoint family separately | mysql | conditional, excluded initially | TBD | pending |
+| V9-OPERATOR-4M | operator deployment: one V9 installation, four instances (pg/oracle/mysql/sqlserver) | pg | first-release target | recorded per run in `evidence-<mode>.json` (`version()`/`server_version` plus the driver revision); the driver gates on nothing here | **accepted (scope-limited)**; re-verified 2026-12-31 over `sslmode=verify-full` (pg 62/8, oracle 53/17, mysql 56/14, sqlserver 55/15 passed/skipped, zero failures; artifacts `live/artifacts/operator-<mode>/`) |
+| V9-A-PG | all-mode packaging initialized as PG | pg | first-release target | KingbaseES V009R001C010 all-mode package, PG-mode instance; exact revision in artifacts | **accepted (scope-limited)** 2026-12-31 over `sslmode=verify-full` (pg 62/8 passed/skipped, zero failures; artifacts `live/artifacts/pg/`) |
+| V9-A-ORA | all-mode packaging initialized as Oracle | pg | first-release target | KingbaseES V009R001C010 all-mode package, Oracle-mode instance; exact revision in artifacts | **accepted (scope-limited)** 2026-12-31 over `sslmode=verify-full` (oracle 53/17 passed/skipped, zero failures; artifacts `live/artifacts/oracle/`) |
+| V9-A-MY | all-mode packaging initialized as MySQL | pg | first-release target | KingbaseES V009R001C010 all-mode package, MySQL-mode instance; exact revision in artifacts | **accepted (scope-limited)** 2026-12-31 over `sslmode=verify-full` (mysql 56/14 passed/skipped, zero failures; artifacts `live/artifacts/mysql/`) |
+| V9-A-SQL | all-mode packaging initialized as SQLServer | pg | first-release target | KingbaseES V009R001C010 all-mode package, SQLServer-mode instance; exact revision in artifacts | **accepted (scope-limited)** 2026-12-31 over `sslmode=verify-full` (sqlserver 55/15 passed/skipped, zero failures; artifacts `live/artifacts/sqlserver/`) |
+| V9-S-ORA | actual Oracle single-mode packaging | pg | first-release target if confirmed available | TBD | **temporarily unsupported**: the deployment uses the all-mode package only; no single-mode packaging instance is available |
+| V9-S-MY | actual MySQL single-mode packaging | pg | first-release target if confirmed available | TBD | **temporarily unsupported**: the deployment uses the all-mode package only; no single-mode packaging instance is available |
+| V9-S-SQL | actual SQLServer single-mode packaging | pg | first-release target if confirmed available | TBD | **temporarily unsupported**: the deployment uses the all-mode package only; no single-mode packaging instance is available |
+| V8-LATER | concrete V8R6 build/mode to be selected | pg | later, excluded initially | TBD | **temporarily unsupported**: later scope, excluded initially |
+| MYSQL-M5 | each confirmed native-endpoint family separately | mysql | conditional, excluded initially | TBD | **temporarily unsupported**: all four modes expose PG-derived wire; no native MySQL endpoint exists on this deployment |
 
 For every scoped (feature,profile) pair with live/both verification, the default was pending; the
 override records below carry the accepted set. Each record names the profile, the covering live
@@ -261,11 +266,13 @@ test, the artifact (`live/artifacts/<mode>/`, local and gitignored), the capture
 temporary ordinary login for the V2 capture). Aggregate Live is accepted for this profile only
 under the scope limits recorded in the [live acceptance record](go-driver-development.md#96-scope-limits).
 
-The accepted profile is the only deployment provided for this phase, and it cannot be extended or
-reconfigured: no TLS listener, no additionally enabled auth method, no replica, no native MySQL
-endpoint and no V9-A-*/V9-S-* packaging deployment is reachable. The pending rows below (F-801,
-F-803, F-804/F-805/F-243, F-241–F-249, F-806) and the `TBD` profile rows above keep that state and
-are neither accepted nor newly deferred; [development plan section 8.1](go-driver-development.md#81-verification-environment-availability-2026-11-26)
+The deployment provides one V9R1C010 all-mode installation with four PG-wire instances and TLS
+enabled (`sslmode=verify-full` with the deployment CA). It does not provide additionally enabled auth
+methods (`sys_hba.conf` is SCRAM-only), a replica/standby, a native MySQL endpoint, GSS/SSPI
+infrastructure, V8R6 or single-mode packaging. The pending Live rows below (F-801, F-803, F-243,
+F-241–F-242, F-244–F-249, F-806) and the `V9-S-*`/`MYSQL-M5` profile rows are **temporarily
+unsupported** for this environment and keep their recorded `pending` states;
+[development plan section 8.1](go-driver-development.md#81-verification-environment-availability-2026-12-31)
 records each environment-blocked proof.
 
 | Feature(s) | Covering live test(s) | Profiles |
@@ -295,9 +302,11 @@ records each environment-blocked proof.
 | F-703 | `TestLiveListenerNotification` | pg |
 | F-704 | `TestLiveNoticeHandler` | all four |
 | F-709 | `TestLiveBoundaryValues`, `TestLiveModeTypeCodecs` (direct and prepared results compared per mode) | all four |
-| F-801 / F-803 | none | pending: those auth methods are not enabled on this deployment |
+| F-801 / F-803 | none | pending — temporarily unsupported: the current server enables only `scram-sha-256` |
 | F-802 | every live connection authenticated with `scram-sha-256` | all four (enabled method set) |
-| F-804, F-805, F-243 | offline only | pending: live TLS is deferred by O8 (no TLS listener) |
+| F-804 | `TestLiveTLSModes` (require, verify-ca, verify-full with CA, client material, disable), `TestLiveTLSRejectsBadTrust` (missing root, untrusted CA) | all four |
+| F-805 | `TestLiveTLSModes` client-certificate subtest; POSIX private-key permission branches stay offline/CI | all four (client material); offline/CI permissions |
+| F-243 | offline only | pending — temporarily unsupported: native MySQL endpoint absent (M5) |
 | F-901, F-903 | `TestLiveServerErrorFields`, `TestLiveBackendTerminationRecovery` (server-side kill: next command fails, no replay, fresh connection works) | all four |
 | F-708 | `TestLiveCommitRolledBackTransactionReportsError` (a failed statement aborts the transaction, COMMIT returns `ErrTransactionRolledBack`, the connection stays usable) | pg/oracle/mysql; SQLServer mode keeps the transaction active after a statement error and does not return a ROLLBACK completion |
 | F-1104 | `TestLiveCrossModeConcurrency` (two DSNs, `-race`, 8 workers per pool), `TestLivePoolConcurrency` (four-connection pool, 8 workers × 20 queries) | the recorded runs covered pg+oracle, pg+mysql and mysql+sqlserver |
@@ -306,14 +315,14 @@ records each environment-blocked proof.
 | F-1103 | the recorded four-mode acceptance command and its `evidence-<mode>.json` artifacts | all four |
 | F-707 | `TestLiveCopyInRawRoundTrip` (COPY OUT payload re-imported verbatim, text and binary, malformed payload aborts) | all four |
 | F-705 | `TestLiveCopyInBinaryTyped` (typed rows read back per column, NULL row, prepare-time rejection, out-of-range abort), `TestLiveCopyInBinaryScalarTypes` (uuid/json/jsonb/timestamp/time; SQL Server `datetime` for `rowversion`), `TestLiveCopyInBinaryModeTypes` (signed/unsigned tinyint, bit, datetime), `TestLiveSQLServerRowversionIsOpaque` (a real `rowversion` column is refused at prepare) | all four; the rowversion probe is sqlserver |
-| F-106 | `TestLiveMultiHostFailover` (unresolvable first candidate, all-failing aggregate) | all four; `target_session_attrs` read-write/read-only stay offline (no replica to distinguish) |
+| F-106 | `TestLiveMultiHostFailover` (unresolvable first candidate, all-failing aggregate), `TestLiveTargetSessionAttrs` (read-write accepted, read-only rejected on the primary) | all four; a successful read-only target selection is temporarily unsupported without a replica |
 | F-1105 | `TestLivePerformanceBaseline` (`KINGBASE_TEST_PERF=1`, log-only) | all four |
 
 Live states that stay pending for this profile, with the reason:
 
 | Feature | Reason |
 |---|---|
-| F-801, F-803 (cleartext/MD5, SM3) | not enabled by `sys_hba.conf`; implemented and replayed offline |
-| F-804, F-805, F-243 (TLS) | no TLS listener; deferred by O8 |
-| F-806 (GSS/SSPI) | formally deferred feature: needs a Kerberos-enabled deployment the profile does not have |
-| F-241–F-249 (native MySQL) | conditional M5 scope; nothing is claimed from PG-wire evidence |
+| F-801, F-803 (cleartext/MD5, SM3) | temporarily unsupported by the current deployment: `sys_hba.conf` enables only `scram-sha-256`; implemented and replayed offline |
+| F-806 (GSS/SSPI/channel binding) | temporarily unsupported: the deployment has no Kerberos/SSPI infrastructure; formally deferred by T-059 |
+| F-241–F-242, F-244–F-249 (native MySQL) | temporarily unsupported: all four modes use the PG-derived protocol, no native MySQL endpoint; conditional M5 scope, nothing claimed from PG-wire evidence |
+| F-243 (native MySQL TLS) | temporarily unsupported: native MySQL backend absent (M5) |

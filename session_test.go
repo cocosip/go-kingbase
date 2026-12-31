@@ -227,6 +227,9 @@ func TestSessionStateChangingSQL(t *testing.T) {
 		{"SELECT 1 -- note\r; SET search_path TO app", true},
 		{"COPY t FROM STDIN", false},
 		{"", false},
+		{"SELECT 'unterminated", false},
+		{`CREATE "TEMP" TABLE t (id int)`, false},
+		{"CREATE OR", false},
 	} {
 		if got := sessionStateChangingSQL(tc.query); got != tc.want {
 			t.Errorf("sessionStateChangingSQL(%q) = %t, want %t", tc.query, got, tc.want)
@@ -248,6 +251,7 @@ func TestSessionDropsPreparedStatements(t *testing.T) {
 		{"DISCARD PLANS", false},
 		{"SELECT 1; DEALLOCATE ALL", true},
 		{"SELECT 'DISCARD ALL'", false},
+		{"SELECT 'unterminated", false},
 	} {
 		if got := sessionDropsPreparedStatements(tc.query); got != tc.want {
 			t.Errorf("sessionDropsPreparedStatements(%q) = %t, want %t", tc.query, got, tc.want)

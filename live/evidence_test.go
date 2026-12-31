@@ -90,12 +90,11 @@ func TestLiveEvidenceMatrix(t *testing.T) {
 	record("builtin_shapes", shapes)
 
 	// V8: TLS is offered or not; the measured error is the evidence.
-	requireDSN := dsn
-	if strings.Contains(requireDSN, " sslmode=") {
-		requireDSN = strings.Split(requireDSN, " sslmode=")[0] + " sslmode=require"
-	} else {
-		requireDSN += " sslmode=require"
+	baseCfg, cfgErr := kingbase.ParseConfig(dsn)
+	if cfgErr != nil {
+		t.Fatalf("ParseConfig for TLS evidence: %v", cfgErr)
 	}
+	requireDSN := liveTLSDSN(t, baseCfg, kingbase.SSLRequire, "")
 	requireDB, err := sql.Open("kingbase", requireDSN)
 	if err != nil {
 		record("tls_require_error", err.Error())
@@ -109,6 +108,36 @@ func TestLiveEvidenceMatrix(t *testing.T) {
 			record("tls_require", "connected")
 		}
 		_ = requireDB.Close()
+	}
+	// V8: capture the verified trust path when the CA is supplied. The
+	// dedicated TLS tests assert these paths; the artifact keeps the
+	// observation for the acceptance record.
+	if baseCfg != nil {
+		if root := liveTLSRootCertOptional(baseCfg); root != "" {
+			fullDSN := liveTLSDSN(t, baseCfg, kingbase.SSLVerifyFull, root)
+			fullDB, err := sql.Open("kingbase", fullDSN)
+			if err != nil {
+				record("tls_verify_full_error", err.Error())
+			} else {
+				pingCtx, pingCancel := context.WithTimeout(context.Background(), 15*time.Second)
+				err := fullDB.PingContext(pingCtx)
+				pingCancel()
+				if err != nil {
+					record("tls_verify_full_error", err.Error())
+				} else {
+					record("tls_verify_full", "connected")
+					if conn, connErr := fullDB.Conn(ctx); connErr == nil {
+						var ssl bool
+						if queryErr := conn.QueryRowContext(ctx,
+							"SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid = pg_backend_pid()").Scan(&ssl); queryErr == nil {
+							record("tls_session_ssl", ssl)
+						}
+						_ = conn.Close()
+					}
+				}
+				_ = fullDB.Close()
+			}
+		}
 	}
 
 	// V14: the compatibility mode is an internal override, not a session GUC.

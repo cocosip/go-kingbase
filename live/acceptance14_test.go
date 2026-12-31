@@ -4,6 +4,7 @@ package live_test
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +30,26 @@ func TestLiveModePlaceholderAndQuoting(t *testing.T) {
 	}
 
 	switch meta.Mode.String() {
+	case "pg":
+		if err := conn.QueryRowContext(ctx, "SELECT :1::int4 + 1", int64(2)).Scan(&number); err != nil {
+			t.Fatalf("PG colon positional placeholder: %v", err)
+		}
+		if number != 3 {
+			t.Errorf("PG colon positional placeholder value = %d, want 3", number)
+		}
+		if err := conn.QueryRowContext(ctx, "SELECT $v::int4", sql.Named("v", int64(5))).Scan(&number); err != nil {
+			t.Fatalf("PG dollar named placeholder: %v", err)
+		}
+		if number != 5 {
+			t.Errorf("PG dollar named placeholder value = %d, want 5", number)
+		}
+		var quoted int64
+		if err := conn.QueryRowContext(ctx, `SELECT ?::int4 AS "probe_alias"`, int64(5)).Scan(&quoted); err != nil {
+			t.Fatalf("PG double-quoted identifier: %v", err)
+		}
+		if quoted != 5 {
+			t.Errorf("PG double-quoted value = %d, want 5", quoted)
+		}
 	case "mysql":
 		var alias int64
 		if err := conn.QueryRowContext(ctx, "SELECT ?::int4 AS `probe_alias`", int64(5)).Scan(&alias); err != nil {

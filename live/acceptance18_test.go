@@ -25,15 +25,17 @@ func liveEndpointDSN(t *testing.T, cfg *kingbase.Config, hosts []string, ports [
 	for i, port := range ports {
 		portsText[i] = strconv.Itoa(port)
 	}
-	text := strings.Join([]string{
+	fields := []string{
 		"host=" + strings.Join(hosts, ","),
 		"port=" + strings.Join(portsText, ","),
 		"user=" + quote(cfg.User),
 		"password=" + quote(cfg.Password),
 		"dbname=" + quote(cfg.Database),
 		"sslmode=" + cfg.SSLMode.String(),
-		"connect_timeout=5",
-	}, " ")
+	}
+	fields = append(fields, liveTLSParams(cfg)...)
+	fields = append(fields, "connect_timeout=5")
+	text := strings.Join(fields, " ")
 	if _, err := kingbase.ParseConfig(text); err != nil {
 		t.Fatalf("built DSN does not parse: %v", err)
 	}

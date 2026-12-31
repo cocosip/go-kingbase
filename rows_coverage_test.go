@@ -236,6 +236,22 @@ func TestRowsCovNextResultSetBranches(t *testing.T) {
 		}
 	})
 
+	t.Run("drain error is uncertain", func(t *testing.T) {
+		result := queryCovRowsQuery(t, func(peer *testpeer.Conn) {
+			rowsBefore(peer)
+			// A message the result drain cannot accept before CommandComplete.
+			_ = peer.WriteMessage(wire.MsgParseComplete, nil)
+		})
+		err := result.NextResultSet()
+		if err == nil {
+			t.Fatal("NextResultSet succeeded although the drain response was invalid")
+		}
+		var uncertainErr *UncertainError
+		if !errors.As(err, &uncertainErr) {
+			t.Fatalf("NextResultSet drain error = %T %v, want *UncertainError", err, err)
+		}
+	})
+
 	t.Run("notice before the next set", func(t *testing.T) {
 		result := queryCovRowsQuery(t, func(peer *testpeer.Conn) {
 			rowsBefore(peer)

@@ -3,6 +3,7 @@
 > Status: describes the released PG-wire behaviour. Where status or scope matters, the
 > [capability matrix](go-driver-capabilities.md) and the
 > [live acceptance record](go-driver-development.md#94-accepted-profile-operator-four-mode-run-2026-11-26)
+> and its [TLS re-acceptance](go-driver-development.md#941-tls-enabled-re-acceptance-2026-12-31)
 > are authoritative; this page is the practical reference.
 
 ## Install
@@ -382,15 +383,15 @@ of the import may have reached the server, so it is not a retry-safe `driver.Err
 ## Server-side limitations
 
 These are properties of the reference deployment (KingbaseES V009R001C010, one installation with
-four PG-wire instances on ports 54321–54324), confirmed against it on 2026-12-14. The driver fails
+four PG-wire instances on ports 54321–54324), confirmed against it on 2026-12-31. The driver fails
 closed where it can; the point of this table is that a caller must not plan around a server feature
 that is not there.
 
 | Area | What the deployment provides | What that means for the driver |
 |---|---|---|
 | Transport / protocol | All four modes answer the Kingbase PG-derived protocol; no native MySQL endpoint, no TDS endpoint | `wire_protocol=pg` only. `wire_protocol=mysql` is rejected before a port is dialled; MySQL/TDS clients cannot connect to 54322/54324 |
-| TLS | No TLS listener; every port rejects `sslmode=require` | Use `sslmode=disable` on this deployment. TLS trust policy is implemented and offline-proven, but no live TLS evidence exists (V8/O8), and there is no plaintext fallback |
-| Authentication | `sys_hba.conf` enables `scram-sha-256` only | Connections authenticate with SCRAM. Cleartext/MD5/SM3 are implemented and replayed offline, but stay unproven live because the deployment does not enable them |
+| TLS | `ssl = on` for all four instances with one shared self-signed CA; server certificate SAN includes `172.16.2.101`, `127.0.0.1` and `localhost`; `sslmode=disable` remains accepted | Use `sslmode=require` for encryption, or `verify-full` with `sslrootcert=ca.crt` for identity; `verify-ca` also requires the CA. Live acceptance evidence (require/verify-ca/verify-full, client material, missing/wrong CA rejection) is under `live/artifacts/` (V8) |
+| Authentication | `sys_hba.conf` enables `scram-sha-256` only | Connections authenticate with SCRAM. Cleartext/MD5/SM3 are implemented and replayed offline, but their live proof is temporarily unsupported because the deployment does not enable those methods |
 | Compatibility mode | `database_mode` is fixed at `initdb -m` and read-only at runtime; four modes means four instances/ports | `compatibilityMode` is a client declaration validated against the server report, never a mode switch. Ports 54321/54322/54323/54324 serve oracle/mysql/pg/sqlserver |
 | SQL Server mode | T-SQL subset: `IDENTITY`, `TOP`, `ISNULL`, `LEN`, `NVARCHAR` work; `GETDATE()`/`{fn now()}` and parts of the date-function set do not; bare `COMMIT`/`ROLLBACK` are rejected; the PG `ARRAY[]` literal is rejected; a `timestamp` column is `rowversion` | The mode profile renders `BEGIN/COMMIT/ROLLBACK TRANSACTION`, keeps `sql.Out` refused as an unverified form, and reports the array rejection from the server. Full T-SQL needs the separate V9R4 SQL Server distribution |
 | MySQL mode | `\|\|` is logical OR, not concatenation; `@@variable` is not supported | Write `concat()` for string concatenation and `version()`/`current_setting()` instead of `@@` variables; the driver does not translate either because that would rewrite caller SQL |
@@ -400,6 +401,7 @@ that is not there.
 | Typed binary COPY | Storage types without an encoder (`numeric`, `interval`, `rowversion`, arrays) exist in the modes | `CopyInBinary` rejects those columns at prepare; use text COPY, raw COPY or an explicit SQL cast as appropriate |
 | Server-side COPY | `COPY ... TO <file>` / `TO PROGRAM` write on the server | The driver refuses them before sending and points to `COPY ... TO STDOUT`, which streams the payload to the client |
 | GSS/SSPI | No Kerberos/SSPI infrastructure | Unsupported authentication requests fail closed; F-806 stays deferred |
+| Target selection | One read-write primary per mode; no replica/standby instance | `target_session_attrs=read-write` succeeds and `read-only` is rejected on the primary (live-proven); a successful read-only selection is temporarily unsupported until a replica exists |
 
 ## Migrating from the vendor Go SDK
 
@@ -466,11 +468,11 @@ unverified instead of being presented as supported.
 
 | Area | Vendor Go SDK | This driver |
 |---|---|---|
-| `:1` positional bind | rewrites it to `$n` in every mode | passes through as a native bind outside PG mode; in PG mode the statement fails before sending with `statement expects 0 arguments` |
-| `$name` named bind | rewrites it to `$n` | left to the server; the argument count then disagrees and the statement fails before sending |
+| `:1` positional bind | rewrites it to `$n` in every mode | PG profile rewrites `:n` positional binds to `$n` in occurrence order; compatibility modes keep the server's native `:n`/`@var` pass-through with the server-owned count |
+| `$name` named bind | rewrites it to `$n` | PG profile binds `$name` as a named placeholder like `:name`; compatibility modes leave it to the server (no `$name` rewrite) |
 | mixed `?` + `$n`, `:` + `@name`, `sql.Named` on a positional statement | bound positionally | rejected before sending, by design |
 | SQLServer bare procedure with arguments | `Exec("proc", 1)` works | rejected before sending; `EXEC proc $1` works, and the argument-less bare name is still rewritten |
-| SQLServer `sql.Out` | sets OUT/INOUT flag bits in Parse | refused in SQLServer mode; the recorded "listener limitation" is **unverified**, because this driver never sends those flags |
+| SQLServer `sql.Out` | sets OUT/INOUT flag bits in Parse | temporarily unsupported on the SQL Server-compatible listener for the driver's parameterized CALL form; the vendor OUT-flag form is **unverified**, because this driver never sends those flags |
 | `*ReturnStatus` | assigns the procedure return value | not implemented (deferred, see the migration ledger) |
 | listener lifecycle | reconnects, re-issues `LISTEN`, offers dynamic `Listen`/`Ping` | one connection, no resync; an overflow retires the listener with `ErrNotificationGap` and a new one must be constructed |
 | notice fields | full `*Error` (Detail, Hint, positions, Where) and a handler set at runtime | `Notice{Severity, Code, Message}`, handler fixed when the connector is built |
@@ -504,13 +506,16 @@ Examples do not add live evidence.
 ## Scope of this release
 
 - PG wire against V9 deployments, `pg`/`oracle`/`mysql`/`sqlserver` compatibility modes.
-- Live TLS acceptance is deferred by operator decision: the trust policy, certificates and
-  downgrade rules are implemented and covered offline, but no TLS listener was available.
-- Not in this release: the native MySQL backend (`wire_protocol=mysql`), V8R6 evidence, GSS/SSPI
-  channel binding, and TLS live evidence. Each is a recorded deferral with a revisit condition in
-  the [development plan](go-driver-development.md).
+- Live TLS acceptance is proven on the TLS-enabled deployment: require, verify-ca, verify-full
+  with the deployment CA, client certificate material and missing/wrong-CA rejection are live
+  evidence (V8); the trust policy has no plaintext fallback.
+- Temporarily unsupported by the current server deployment: cleartext/MD5/SM3 authentication
+  (`sys_hba.conf` enables only `scram-sha-256`), the native MySQL backend (`wire_protocol=mysql`,
+  no native endpoint), V8R6 evidence, GSS/SSPI channel binding (no Kerberos/SSPI), single-mode
+  packaging profiles and a successful read-only `target_session_attrs` selection (no replica).
+  The driver fails closed for these forms and keeps any offline proof scoped as such.
 - The vendor conveniences the ledger marks `defer` (`*ReturnStatus`, the routine conveniences and
   automatic routine OUT cursor creation) have no counterpart here, so code that uses them does not
   compile instead of misbehaving. Branches inside shipped features that still lack a named test are
-  listed as test gaps in the [development plan](go-driver-development.md#83-known-test-gaps-2026-12-14);
+  listed as test gaps in the [development plan](go-driver-development.md#83-known-test-gaps-2026-12-31);
   a test gap is not a deferral and does not change a documented contract.

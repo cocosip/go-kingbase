@@ -419,6 +419,84 @@ func TestCopyCovUnescapeOption(t *testing.T) {
 	}
 }
 
+// TestCopyCovUnescapeOptionErrorsAndHexDigits covers the malformed escape
+// paths and the upper/lower-case hex digit branches of an E-string option.
+func TestCopyCovUnescapeOptionErrorsAndHexDigits(t *testing.T) {
+	cases := []struct {
+		name    string
+		value   string
+		want    string
+		wantErr string
+	}{
+		{"invalid hexadecimal escape", `\x`, "", "invalid hexadecimal escape"},
+		{"invalid hexadecimal digit", `\xG`, "", "invalid hexadecimal escape"},
+		{"short unicode escape", `\u12`, "", "short unicode escape"},
+		{"invalid unicode digit", `\u12ZZ`, "", "invalid unicode escape"},
+		{"invalid unicode code point", `\U00110000`, "", "invalid unicode code point"},
+		{"unknown escape kept", `\q`, "q", ""},
+		{"uppercase hex", `\x4E`, "N", ""},
+		{"lowercase hex", `\x4e`, "N", ""},
+		{"hex stops at non-digit", `\x4Z`, "\x04Z", ""},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			got, err := unescapeCopyOption(testCase.value)
+			if testCase.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), testCase.wantErr) {
+					t.Fatalf("unescapeCopyOption(%q) error = %v, want %q", testCase.value, err, testCase.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unescapeCopyOption(%q): %v", testCase.value, err)
+			}
+			if got != testCase.want {
+				t.Fatalf("unescapeCopyOption(%q) = %q, want %q", testCase.value, got, testCase.want)
+			}
+		})
+	}
+}
+
+// TestCopyCovOptionValueErrors covers the unterminated and malformed quoted
+// option values reached through the FORMAT reader.
+func TestCopyCovOptionValueErrors(t *testing.T) {
+	for _, testCase := range []struct {
+		name  string
+		query string
+		want  string
+	}{
+		{"unterminated string option", "COPY t FROM STDIN WITH (FORMAT 'csv)", "unterminated COPY option value"},
+		{"unterminated E-string option", "COPY t FROM STDIN WITH (FORMAT E'csv)", "unterminated COPY option value"},
+		{"invalid E-string escape", `COPY t FROM STDIN WITH (FORMAT E'\xZZ')`, "invalid hexadecimal escape"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			if _, _, err := copyFormatOption(testCase.query); err == nil ||
+				!strings.Contains(err.Error(), testCase.want) {
+				t.Fatalf("copyFormatOption(%q) error = %v, want %q", testCase.query, err, testCase.want)
+			}
+		})
+	}
+}
+
+// TestCopyCovFramingValidateEmptyNull covers the direct validate guard for a
+// marker the row framing cannot represent.
+func TestCopyCovFramingValidateEmptyNull(t *testing.T) {
+	framing := defaultCopyFraming
+	framing.null = ""
+	if err := framing.validate(); err == nil || !strings.Contains(err.Error(), "empty value") {
+		t.Fatalf("validate with an empty NULL marker = %v, want an empty-value rejection", err)
+	}
+}
+
+// TestCopyCovRejectMultiStatementMalformed covers the lexical-error path of the
+// multi-statement COPY guard before any bytes are sent.
+func TestCopyCovRejectMultiStatementMalformed(t *testing.T) {
+	profile, _ := ModePG.profile()
+	if err := rejectMultiStatementCopy("COPY t FROM STDIN; SELECT 'unterminated", profile); err == nil {
+		t.Fatal("rejectMultiStatementCopy accepted a malformed batch")
+	}
+}
+
 // TestCopyCovCopyOutRowsNextArgumentCount pins the chunk-stream contract: one
 // column, and a drained stream answers io.EOF.
 func TestCopyCovCopyOutRowsNextArgumentCount(t *testing.T) {

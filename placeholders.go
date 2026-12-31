@@ -70,7 +70,7 @@ type namedPlaceholders struct {
 func (n *namedPlaceholders) rewrite(query string, start int, out *strings.Builder, collector *targetCollector) (int, error) {
 	prefix := query[start]
 	if n.prefix != 0 && n.prefix != prefix {
-		return 0, errors.New("kingbase: mixed @ and : named placeholders in one statement")
+		return 0, errors.New("kingbase: mixed named placeholder prefixes in one statement")
 	}
 	n.prefix = prefix
 	end := identifierEnd(query, start+1)
@@ -107,6 +107,7 @@ func planPlaceholders(profile modeProfile, query string) (placeholderPlan, error
 	next := 0        // ordinal assigned to the next ? placeholder
 	explicitMax := 0 // largest explicit $n index
 	sawQuestion := false
+	sawColonPositional := false
 	sawExplicit := false
 	sawNative := false
 	explicitSeen := make(map[int]bool, 4)
@@ -128,6 +129,20 @@ func planPlaceholders(profile modeProfile, query string) (placeholderPlan, error
 			for end < len(query) && isASCIIDigit(query[end]) {
 				end++
 			}
+			if end == i+1 && profile.namedPlaceholders && !identifierByteBefore(query, i) &&
+				i+1 < len(query) && isIdentifierStart(query[i+1]) {
+				// The vendor SDK accepts $name as a named bind; in the PG
+				// profile (where it has no native meaning) bind it by name.
+				if sawQuestion || sawColonPositional || sawExplicit {
+					return placeholderPlan{}, errMixedPlaceholders
+				}
+				end, err := named.rewrite(query, i, &out, &collector)
+				if err != nil {
+					return placeholderPlan{}, err
+				}
+				i = end
+				continue
+			}
 			if end == i+1 || identifierByteBefore(query, i) {
 				// A lone $ or a $ inside an identifier is not a placeholder.
 				out.WriteByte(char)
@@ -138,7 +153,7 @@ func planPlaceholders(profile modeProfile, query string) (placeholderPlan, error
 			if err != nil || index < 1 {
 				return placeholderPlan{}, fmt.Errorf("kingbase: invalid placeholder %q", query[i:end])
 			}
-			if sawQuestion || len(named.names) != 0 {
+			if sawQuestion || sawColonPositional || len(named.names) != 0 {
 				return placeholderPlan{}, errMixedPlaceholders
 			}
 			sawExplicit = true
@@ -155,7 +170,7 @@ func planPlaceholders(profile modeProfile, query string) (placeholderPlan, error
 				i = end
 				continue
 			}
-			if sawExplicit || len(named.names) != 0 {
+			if sawExplicit || sawColonPositional || len(named.names) != 0 {
 				return placeholderPlan{}, errMixedPlaceholders
 			}
 			sawQuestion = true
@@ -170,8 +185,28 @@ func planPlaceholders(profile modeProfile, query string) (placeholderPlan, error
 				i += 2
 				continue
 			}
+			if profile.namedPlaceholders && i+1 < len(query) && isASCIIDigit(query[i+1]) &&
+				namedPlaceholderStart(query, i) {
+				// The vendor SDK rewrites :1 positional binds to $n; the PG
+				// profile has no native :n syntax, so make them positional
+				// placeholders in occurrence order.
+				if sawQuestion || sawExplicit || len(named.names) != 0 {
+					return placeholderPlan{}, errMixedPlaceholders
+				}
+				end := i + 1
+				for end < len(query) && isASCIIDigit(query[end]) {
+					end++
+				}
+				sawColonPositional = true
+				next++
+				collector.add(query, next, end)
+				out.WriteString("$")
+				out.WriteString(strconv.Itoa(next))
+				i = end
+				continue
+			}
 			if profile.namedPlaceholders && i+1 < len(query) && isIdentifierStart(query[i+1]) && namedPlaceholderStart(query, i) {
-				if sawQuestion || sawExplicit {
+				if sawQuestion || sawColonPositional || sawExplicit {
 					return placeholderPlan{}, errMixedPlaceholders
 				}
 				end, err := named.rewrite(query, i, &out, &collector)
@@ -201,7 +236,7 @@ func planPlaceholders(profile modeProfile, query string) (placeholderPlan, error
 				continue
 			}
 			if profile.namedPlaceholders && i+1 < len(query) && isIdentifierStart(query[i+1]) && namedPlaceholderStart(query, i) {
-				if sawQuestion || sawExplicit {
+				if sawQuestion || sawColonPositional || sawExplicit {
 					return placeholderPlan{}, errMixedPlaceholders
 				}
 				end, err := named.rewrite(query, i, &out, &collector)
@@ -224,11 +259,11 @@ func planPlaceholders(profile modeProfile, query string) (placeholderPlan, error
 	plan := placeholderPlan{query: out.String(), targets: collector.refs}
 	switch {
 	case sawNative:
-		if sawQuestion || sawExplicit || len(named.names) != 0 {
+		if sawQuestion || sawColonPositional || sawExplicit || len(named.names) != 0 {
 			return placeholderPlan{}, errMixedNativePlaceholders
 		}
 		return placeholderPlan{query: query, args: -1}, nil
-	case sawQuestion:
+	case sawQuestion || sawColonPositional:
 		plan.args = next
 	case sawExplicit:
 		for index := 1; index <= explicitMax; index++ {

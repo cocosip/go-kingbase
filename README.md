@@ -14,20 +14,25 @@ A `database/sql` driver for KingbaseES, implemented independently in Go.
 
 ## Status
 
-The driver is released as a `v0.3` series for KingbaseES PG-wire (V9) deployments.
+The driver is released as a `v0.4` series for KingbaseES PG-wire (V9) deployments.
 The PG-wire implementation covers the initial scope (DSN/auth, catalog, query/binding,
 mode-specific codecs, routine INOUT/`sql.Out` where the listener returns an
 output row, transactions, COPY IN and COPY OUT, cursors, listeners, metadata, generated IDs)
-and passes the offline suite plus a live acceptance harness. One deployment
-profile is accepted (scope-limited): an operator-provided four-instance V9
-deployment, verified in pg/oracle/mysql/sqlserver modes with no failing live test.
+and passes the offline suite plus a live acceptance harness. The operator
+four-instance profile and the all-mode-packaging profiles (`V9-A-PG`, `V9-A-ORA`,
+`V9-A-MY`, `V9-A-SQL`) are accepted (scope-limited), verified in
+pg/oracle/mysql/sqlserver modes with no failing live test.
 The exact server build and driver revision of that run live in the acceptance
 artifacts under `live/artifacts/`, not in this file, so a later run can supersede
-them without a documentation edit. Two limits stay explicit: the deployment
-enables only `scram-sha-256` authentication, and live TLS acceptance (V8) is
-deferred by operator decision because it offers no TLS listener — the TLS trust
-policy is implemented and covered offline, with no plaintext fallback. The native
-MySQL transport, V8R6, GSS/SSPI and live TLS acceptance remain out of scope.
+them without a documentation edit. Live TLS acceptance is proven on the
+TLS-enabled deployment: `sslmode=require`, `verify-ca` and `verify-full` with the
+deployment CA, client certificate material and missing/wrong-CA rejection are
+covered against the real four-mode listeners (V8). Capabilities the current
+deployment cannot support are marked temporarily unsupported: cleartext/MD5/SM3
+authentication (`sys_hba.conf` enables only `scram-sha-256`), the native MySQL
+transport, V8R6, GSS/SSPI, single-mode packaging profiles and replica-dependent
+read-only target selection. For every supported path there is no plaintext
+fallback or silent downgrade.
 The specification, feature matrix and delivery plan are the source of truth for
 scope and acceptance:
 
@@ -85,7 +90,7 @@ environment fallback and programmatic `Config`/`NewConnector` usage.
 
 ## Contract notes
 
-- PG-wire V9 profiles are the first-release target. V8 and the native MySQL
+- PG-wire V9 profiles are the first-release target. V8R6 and the native MySQL
   transport are separate, later acceptance scopes.
 - `compatibilityMode` (alias `compatibility_mode`) defaults to `auto`, which discovers
   the mode from the server's `database_mode` report; an explicit value declares client
@@ -136,12 +141,13 @@ coverage floor on the uploaded profile and a separate Linux job runs
 deterministic Linux test, lint, race and cross-build gates pass; CodeQL and
 Dependabot run on their own schedules.
 
-The reference deployment (V9R1C010, one installation with four instances) offers
-no TLS listener and enables only `scram-sha-256`, and the SQL Server-compatible
-mode implements a T-SQL subset. Those are server-side facts, not driver
-limitations: the [usage reference](docs/go-driver-usage.md#server-side-limitations)
+The reference deployment (V9R1C010, one installation with four instances) enables
+TLS with a self-signed CA and enables only `scram-sha-256` authentication; the
+SQL Server-compatible mode implements a T-SQL subset. Those are server-side
+facts, not driver limitations: the [usage reference](docs/go-driver-usage.md#server-side-limitations)
 records them so a caller does not plan around a capability the server does not
-provide.
+provide. Capabilities the deployment cannot support are marked temporarily
+unsupported in the [capability matrix](docs/go-driver-capabilities.md).
 
 ## Dependency policy
 
